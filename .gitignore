@@ -1,0 +1,14 @@
+data/*
+!data/.gitkeep
+__pycache__/
+*.pyc
+.env
+
+# macOS
+.DS_Store
+
+# Windows
+Thumbs.db
+Desktop.ini
+*.lnk
+*.log

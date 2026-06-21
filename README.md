@@ -74,7 +74,6 @@
 |------|------|------|
 | `/v1/chat/completions` | POST | 聊天补全（支持流式 `stream: true` 和非流式） |
 | `/v1/models` | GET | 模型列表 |
-| `/v1/models/{id}` | GET | 单个模型详情 |
 | `/health` | GET | 健康检查 |
 
 ### 认证方式
@@ -172,6 +171,17 @@ Token 提取需要在安装了 WorkBuddy 的 Windows 机器上完成。核心原
 | 端口 | 19090（可配置） |
 | 网络 | 能访问 `copilot.tencent.com` |
 | Token | 从 WorkBuddy 提取一次即可 |
+
+### Python 依赖
+
+```
+fastapi>=0.115.0
+uvicorn>=0.34.0
+httpx>=0.28.0
+pyjwt>=2.10.0
+websockets>=14.0
+python-dotenv>=1.0.0
+```
 
 ### 部署命令
 
@@ -312,6 +322,19 @@ sudo systemctl status workbuddy-proxy | grep Memory
 .
 ├── README.md                   # 本文件
 ├── agent.md                    # AI Agent 操作指南
+├── server.py                   # 主服务（FastAPI，核心代码）
+├── requirements.txt            # Python 依赖
+├── .env.example                # 配置模板
+├── Dockerfile                  # Docker 构建文件
+├── docker-compose.yml          # Docker Compose 配置
+├── ecosystem.config.cjs        # PM2 配置
+├── extract_token.py            # CDP 方式提取 Token（旧版 WorkBuddy）
+├── extract_token_remote.py     # 远程 CDP 提取 Token
+├── get_token.py                # 一键提取工具（macOS 为主）
+├── start.sh / start.bat        # 启动脚本
+├── data/                       # Token 文件目录
+├── tests/                      # 测试
+├── MODEL_ANALYSIS.md           # 模型可用性测试报告
 └── docs/
     ├── source-code.md          # 源代码结构与核心逻辑
     ├── token-extraction.md     # Token 提取（DPAPI 解密）完整流程

@@ -5,7 +5,7 @@ WORKDIR /app
 COPY requirements.txt .
 RUN pip install --no-cache-dir -r requirements.txt
 
-COPY server.py extract_token.py ./
+COPY server.py extract_token.py extract_token_remote.py get_token.py ./
 
 RUN mkdir -p /app/data
 

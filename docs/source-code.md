@@ -32,12 +32,14 @@ GitHub: [rocky99261/workbuddy-proxy](https://github.com/rocky99261/workbuddy-pro
 ### 架构
 
 ```
-客户端 (Claude Code / Cherry Studio / etc.)
-    ↓ OpenAI 兼容请求
+客户端 (Claude Code / Cherry Studio / Cursor / etc.)
+    ↓ OpenAI 兼容请求 (stream: true/false)
 server.py (FastAPI, 端口 19090)
-    ↓ 注入 auth headers
+    ↓ 校验 API Key → 映射模型名 → 注入 auth headers
+    ↓ 思维模型自动注入 reasoning 参数
 copilot.tencent.com/v2/chat/completions
-    ↓ 返回响应
+    ↓ 流式: SSE 事件逐行转发
+    ↓ 非流式: 累积所有 chunk 后返回完整 JSON
 server.py → 转换为 OpenAI 格式 → 客户端
 ```
 

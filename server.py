@@ -228,7 +228,7 @@ class TokenManager:
         }
         if self.department_info:
             headers["X-Department-Info"] = self.department_info
-        async with httpx.AsyncClient(verify=False) as client:
+        async with httpx.AsyncClient() as client:
             resp = await client.post(
                 f"{WB_API_BASE}/v2/plugin/auth/token/refresh",
                 headers=headers,
@@ -249,6 +249,7 @@ class TokenManager:
                 await self._extract_from_cdp()
 
     async def _extract_from_cdp(self):
+        """Extract token via CDP (deprecated: WorkBuddy 5.1.4+ no longer exposes ipcRenderer)."""
         log.info(f"Extracting token from WorkBuddy via CDP ({CDP_URL})...")
         try:
             async with httpx.AsyncClient() as client:
@@ -376,40 +377,39 @@ def resolve_model(model: str) -> str:
 MODELS = [
     # DeepSeek
     {"id": "deepseek-r1", "name": "DeepSeek-R1"},
+    {"id": "deepseek-r1-0528-lkeap", "name": "DeepSeek-R1-LKEAP"},
     {"id": "deepseek-v3", "name": "DeepSeek-V3"},
     {"id": "deepseek-v3.2", "name": "DeepSeek-V3.2"},
     {"id": "deepseek-v3-1", "name": "DeepSeek-V3.1"},
     {"id": "deepseek-v3-0324", "name": "DeepSeek-V3-0324"},
-    {"id": "deepseek-v3-1-volc", "name": "DeepSeek-V3-1-Terminus"},
     {"id": "deepseek-v3-0324-lkeap", "name": "DeepSeek-V3-0324-LKEAP"},
-    {"id": "deepseek-r1-0528-lkeap", "name": "DeepSeek-R1-0528-LKEAP"},
-    {"id": "deepseek-v3-2-volc-ioa", "name": "DeepSeek-V3-2-Volc"},
-    # GPT (5.1–5.4 removed: HTTP 400 on WorkBuddy backend)
-    # Claude
-    {"id": "claude-4.5", "name": "Claude-Sonnet-4.5"},
-    {"id": "claude-opus-4.5", "name": "Claude-Opus-4.5"},
-    {"id": "claude-opus-4.6", "name": "Claude-Opus-4.6"},
-    {"id": "claude-opus-4.6-1m", "name": "Claude-Opus-4.6 (1M context)"},
-    {"id": "claude-sonnet-4.6", "name": "Claude-Sonnet-4.6"},
-    {"id": "claude-sonnet-4.6-1m", "name": "Claude-Sonnet-4.6 (1M context)"},
+    {"id": "deepseek-v3-1-volc", "name": "DeepSeek-V3.1-Volc"},
+    {"id": "deepseek-v4-pro", "name": "DeepSeek-V4-Pro"},
+    {"id": "deepseek-v4-flash", "name": "DeepSeek-V4-Flash"},
+    # Claude (haiku only — opus/sonnet require enterprise auth)
     {"id": "claude-haiku-4.5", "name": "Claude-Haiku-4.5"},
-    # Gemini (3.0-flash removed: returns empty responses)
-    {"id": "gemini-3.0-pro", "name": "Gemini-3.0-Pro"},
-    {"id": "gemini-3.1-flash-lite", "name": "Gemini-3.1-Flash-Lite"},
+    {"id": "claude-4.5-haiku", "name": "Claude-4.5-Haiku"},
+    {"id": "claude-4.5-haiku-thinking", "name": "Claude-4.5-Haiku-Thinking"},
     # GLM
     {"id": "glm-4.6", "name": "GLM-4.6"},
     {"id": "glm-4.7", "name": "GLM-4.7"},
-    {"id": "glm-4.7-ioa", "name": "GLM-4.7-IOA"},
-    {"id": "glm-5.0-ioa", "name": "GLM-5.0"},
-    {"id": "glm-5.0-turbo-ioa", "name": "GLM-5.0-Turbo"},
+    {"id": "glm-5.0", "name": "GLM-5.0"},
+    {"id": "glm-5.1", "name": "GLM-5.1"},
+    {"id": "glm-5.2", "name": "GLM-5.2"},
     {"id": "glm-5v-turbo", "name": "GLM-5v-Turbo"},
     {"id": "glm-5v-turbo-ioa", "name": "GLM-5v-Turbo-IOA"},
     # Hunyuan
-    {"id": "hunyuan-2.0-instruct", "name": "Hunyuan-2.0-Instruct"},
-    {"id": "hunyuan-2.0-instruct-ioa", "name": "Hunyuan-2.0-Instruct-IOA"},
-    {"id": "hunyuan-2.0-thinking-ioa", "name": "Hunyuan-2.0-Thinking"},
+    {"id": "hunyuan-2.0-instruct", "name": "Hunyuan-2.0"},
+    {"id": "hunyuan-2.0-thinking", "name": "Hunyuan-2.0-Thinking"},
+    {"id": "hunyuan-2.0-thinking-ioa", "name": "Hunyuan-2.0-Thinking-IOA"},
+    {"id": "hy3-preview", "name": "Hunyuan-3-Preview"},
     # Kimi
-    {"id": "kimi-k2.5-ioa", "name": "Kimi-K2.5"},
+    {"id": "kimi-k2.6", "name": "Kimi-K2.6"},
+    {"id": "kimi-k2.6-ioa", "name": "Kimi-K2.6-IOA"},
+    {"id": "kimi-k2.7", "name": "Kimi-K2.7"},
+    # MiniMax
+    {"id": "minimax-m3", "name": "MiniMax-M3"},
+    {"id": "minimax-m3-ioa", "name": "MiniMax-M3-IOA"},
     # Default
     {"id": "codewise-default-model-v2", "name": "Default (Codewise)"},
 ]
@@ -425,7 +425,6 @@ http_pool: httpx.AsyncClient | None = None
 async def lifespan(_app: FastAPI):
     global http_pool
     http_pool = httpx.AsyncClient(
-        verify=False,
         timeout=httpx.Timeout(DEFAULT_TIMEOUT, connect=10),
         limits=httpx.Limits(max_connections=50, max_keepalive_connections=10),
     )
@@ -437,7 +436,8 @@ async def lifespan(_app: FastAPI):
 
 app = FastAPI(title="WorkBuddy Proxy", lifespan=lifespan)
 
-# Cherry Studio 等 Electron 应用可能从渲染进程请求本机 API，需放行 CORS
+# CORS: allow all origins since this is a public-facing API proxy.
+# Auth is enforced via API key, not origin.
 app.add_middleware(
     CORSMiddleware,
     allow_origins=["*"],
@@ -762,6 +762,6 @@ async def health():
 if __name__ == "__main__":
     log.info(f"Starting WorkBuddy proxy on port {PROXY_PORT}")
     log.info(f"WB version: {WB_VERSION}")
-    log.info(f"API key: {PROXY_API_KEY}")
+    log.info(f"API key: {PROXY_API_KEY[:8]}...")
     log.info(f"Upstream: {WB_API_BASE}")
     uvicorn.run(app, host="0.0.0.0", port=PROXY_PORT, log_level="info")

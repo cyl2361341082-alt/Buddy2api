@@ -6,7 +6,7 @@
 
 Buddy2api 是 WorkBuddy 的 OpenAI 兼容反向代理，部署在云服务器上，已集成到 CPA。
 
-- **服务器**: `admin@YOUR_SERVER_IP` (SSH 密钥 `~/.ssh/id_ed25519`)
+- **服务器**: `admin@YOUR_SERVER_IP`
 - **代理服务**: `workbuddy-proxy.service`，端口 19090，app.slice，内存限制 150M
 - **安装路径**: `/opt/workbuddy-proxy/`
 - **上游 API**: `https://copilot.tencent.com/v2/chat/completions`
@@ -89,16 +89,16 @@ ssh admin@YOUR_SERVER_IP 'sudo systemctl restart cliproxyapi.service'
 3. **混元模型在 Claude Code 中显示碎**: 上游 API 每个 SSE 事件只吐 1-2 个中文字符，Claude Code 逐行渲染
 4. **模型列表不完整**: proxy 的 `/v1/models` 只返回部分模型，但实际可用的更多（可手动测试）
 
-## 验证过的可用模型（22+）
+## 验证过的可用模型（28）
 
 | 系列 | 模型 |
 |------|------|
-| DeepSeek | deepseek-r1, deepseek-v3, deepseek-v3.2, deepseek-v3-1, deepseek-v4-pro, deepseek-v4-flash |
-| GLM | glm-4.6, glm-4.7, glm-5.0, glm-5.1, glm-5.2, glm-5v-turbo |
-| Claude | claude-haiku-4.5（仅 haiku 系列） |
-| 混元 | hunyuan-2.0-instruct, hunyuan-2.0-thinking, hy3-preview |
-| Kimi | kimi-k2.6, kimi-k2.7 |
-| MiniMax | minimax-m3 |
+| DeepSeek | deepseek-r1, deepseek-r1-0528-lkeap, deepseek-v3, deepseek-v3.2, deepseek-v3-1, deepseek-v3-0324, deepseek-v3-0324-lkeap, deepseek-v3-1-volc, deepseek-v4-pro, deepseek-v4-flash |
+| GLM | glm-4.6, glm-4.7, glm-5.0, glm-5.1, glm-5.2, glm-5v-turbo, glm-5v-turbo-ioa |
+| Claude | claude-haiku-4.5, claude-4.5-haiku, claude-4.5-haiku-thinking（仅 haiku 系列） |
+| 混元 | hunyuan-2.0-instruct, hunyuan-2.0-thinking, hunyuan-2.0-thinking-ioa, hy3-preview |
+| Kimi | kimi-k2.6, kimi-k2.6-ioa, kimi-k2.7 |
+| MiniMax | minimax-m3, minimax-m3-ioa |
 | 默认 | codewise-default-model-v2 |
 
 ## 服务器上下文

@@ -13,6 +13,7 @@ Usage:
 """
 
 import asyncio
+import hmac
 import json
 import logging
 import os
@@ -54,7 +55,7 @@ except ImportError:
 TOKEN_FILE = BASE_DIR / "data" / "token.json"
 
 PROXY_PORT = int(os.getenv("PROXY_PORT", "19090"))
-PROXY_API_KEY = os.getenv("PROXY_API_KEY", "wb-proxy-key")
+PROXY_API_KEY = os.getenv("PROXY_API_KEY", "").strip()
 WB_API_BASE = os.getenv("WB_API_BASE", "https://copilot.tencent.com")
 CDP_URL = os.getenv("CDP_URL", "http://127.0.0.1:9222")
 
@@ -191,8 +192,9 @@ class TokenManager:
         try:
             payload = jwt.decode(self.access_token, options={"verify_signature": False})
             return time.time() > (payload.get("exp", 0) - 300)
-        except Exception:
-            return False
+        except Exception as e:
+            log.warning(f"Failed to decode token, treating as expired: {e}")
+            return True
 
     def _log_token_info(self):
         try:
@@ -452,7 +454,7 @@ def _verify_api_key(request: Request):
     key = auth.replace("Bearer ", "").strip()
     if not key:
         key = (request.headers.get("X-API-Key") or "").strip()
-    if key != PROXY_API_KEY:
+    if not hmac.compare_digest(key, PROXY_API_KEY):
         raise HTTPException(status_code=401, detail="Invalid API key")
 
 
@@ -760,8 +762,14 @@ async def health():
 
 
 if __name__ == "__main__":
+    if not PROXY_API_KEY:
+        log.error("PROXY_API_KEY is not set. Set it via env var or .env file.")
+        log.error("Example: PROXY_API_KEY=$(openssl rand -hex 32) python server.py")
+        sys.exit(1)
+    if len(PROXY_API_KEY) < 16:
+        log.warning("PROXY_API_KEY is shorter than 16 chars — consider using a stronger key")
     log.info(f"Starting WorkBuddy proxy on port {PROXY_PORT}")
     log.info(f"WB version: {WB_VERSION}")
-    log.info(f"API key: {PROXY_API_KEY[:8]}...")
+    log.info(f"API key: {PROXY_API_KEY[:4]}***{PROXY_API_KEY[-4:] if len(PROXY_API_KEY) > 8 else ''}")
     log.info(f"Upstream: {WB_API_BASE}")
     uvicorn.run(app, host="0.0.0.0", port=PROXY_PORT, log_level="info")

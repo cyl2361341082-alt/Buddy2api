@@ -10,6 +10,13 @@
 set -e
 cd "$(dirname "$0")"
 
+# 加载 .env（若存在）
+if [ -f .env ]; then
+    set -a
+    . ./.env
+    set +a
+fi
+
 PROXY_PORT="${1:-19090}"
 if [ "$1" = "--port" ]; then
     PROXY_PORT="$2"
@@ -37,9 +44,22 @@ echo ""
 echo "╔══════════════════════════════════════════════════╗"
 echo "║  WorkBuddy OpenAI-Compatible Reverse Proxy      ║"
 echo "╠══════════════════════════════════════════════════╣"
-echo "║  端口:    http://127.0.0.1:${PROXY_PORT}/v1          ║"
-echo "║  API Key: wb-proxy-key                          ║"
+printf "║  端口:    http://127.0.0.1:%-22s/v1 ║\n" "$PROXY_PORT"
+if [ -n "$PROXY_API_KEY" ]; then
+    KEY_PREFIX="${PROXY_API_KEY:0:4}"
+    KEY_SUFFIX="${PROXY_API_KEY: -4}"
+    printf "║  API Key: %s***%s                       ║\n" "$KEY_PREFIX" "$KEY_SUFFIX"
+else
+    echo "║  API Key: (未设置)                              ║"
+fi
 echo "╚══════════════════════════════════════════════════╝"
 echo ""
+
+if [ -z "$PROXY_API_KEY" ]; then
+    echo "[ERROR] PROXY_API_KEY 未设置，请先配置 .env 或环境变量"
+    echo "        生成: openssl rand -hex 32"
+    echo "        写入: echo \"PROXY_API_KEY=<key>\" >> .env"
+    exit 1
+fi
 
 PROXY_PORT=$PROXY_PORT exec python3 server.py

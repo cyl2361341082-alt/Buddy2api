@@ -8,6 +8,20 @@
 
 ---
 
+## TL;DR（给 AI Agent 的极简部署流程）
+
+```
+1. 服务器（Linux, Python 3.10+）clone 本仓库
+2. 生成强随机 PROXY_API_KEY 并写入 .env
+3. 从装有 WorkBuddy 的 Windows 机器提取 token，scp 到 data/token.json
+4. pip install -r requirements.txt && python server.py
+5. curl /health 验证；客户端用 Authorization: Bearer <PROXY_API_KEY> 调用 /v1/chat/completions
+```
+
+详细分步流程见下方 [快速部署](#快速部署)。
+
+---
+
 ## 工作原理
 
 ```
@@ -24,10 +38,10 @@
 **核心逻辑：**
 
 1. 客户端以 OpenAI 兼容格式发送请求到 proxy（端口 19090）
-2. Proxy 校验本地 API Key，映射模型名，注入 WorkBuddy 的 JWT 认证 headers
+2. Proxy 用 `hmac.compare_digest` 常量时间校验本地 API Key，映射模型名，注入 WorkBuddy 的 JWT 认证 headers
 3. 请求转发到 `copilot.tencent.com/v2/chat/completions`
 4. 上游返回的流式/非流式响应被转换为 OpenAI 标准格式返回给客户端
-5. Token 到期前自动用 refresh_token 续期，全程无需人工干预
+5. Token 到期前 5 分钟自动用 refresh_token 续期，全程无需人工干预
 
 ---
 
@@ -74,15 +88,18 @@
 |------|------|------|
 | `/v1/chat/completions` | POST | 聊天补全（支持流式 `stream: true` 和非流式） |
 | `/v1/models` | GET | 模型列表 |
-| `/health` | GET | 健康检查 |
+| `/health` | GET | 健康检查（无需认证） |
 
 ### 认证方式
 
-所有 API 请求（除 `/health`）需要在 Header 中携带 API Key：
+所有 API 请求（除 `/health`）需要在 Header 中携带 API Key，支持两种等价格式：
 
 ```
 Authorization: Bearer YOUR_WB_API_KEY
+X-API-Key: YOUR_WB_API_KEY
 ```
+
+> **注意**：`YOUR_WB_API_KEY` 是你自己在 `.env` 中设置的 `PROXY_API_KEY`，不是 WorkBuddy 的 JWT。JWT 由 proxy 内部管理，客户端无需关心。
 
 ### 请求示例
 
@@ -144,7 +161,7 @@ Proxy 需要一个 WorkBuddy 的 JWT access_token 才能调用上游 API。这�
 
 ### 自动续期
 
-Proxy 内置自动续期逻辑：Access Token 到期前 5 分钟，自动用 Refresh Token 调用上游 API 获取新 Token，**全程无需人工干预**。
+Proxy 内置自动续期逻辑：Access Token 到期前 5 分钟，自动用 Refresh Token 调用上游 API 获取新 Token，**全程无需人工干预**。续期失败会回退到 CDP 提取（若有 WorkBuddy 本地调试端口）。
 
 ### 手动提取 Token（当自动续期也失效时）
 
@@ -166,11 +183,23 @@ Token 提取需要在安装了 WorkBuddy 的 Windows 机器上完成。核心原
 
 | 项目 | 要求 |
 |------|------|
-| 服务器 | Linux (Ubuntu 22.04+)，Python 3.10+ |
+| 服务器 | Linux (Ubuntu 22.04+) 或 Windows，Python 3.10+ |
 | 内存 | ~50MB（纯 Python），建议 890MB+ |
 | 端口 | 19090（可配置） |
-| 网络 | 能访问 `copilot.tencent.com` |
-| Token | 从 WorkBuddy 提取一次即可 |
+| 网络 | 服务器能访问 `copilot.tencent.com` |
+| Token | 从一台装有 WorkBuddy 的 Windows 机器提取一次 |
+| WorkBuddy 客户端 | 已登录账号、本地有 token 缓存（仅提取时需要，提取后可不常驻） |
+
+### 路径选择
+
+本项目支持 4 种部署方式，按场景选择：
+
+| 方式 | 适用场景 | 文档 |
+|------|---------|------|
+| **systemd**（推荐） | Linux 生产服务器，开机自启 | 本节 + [docs/deployment.md](docs/deployment.md) |
+| **Docker Compose** | 容器化环境、隔离部署 | [Docker 部署](#方式-bdocker-compose) |
+| **PM2** | 跨平台、需要进程管理 | [ecosystem.config.cjs](ecosystem.config.cjs) |
+| **裸脚本** | 本地调试、临时运行 | `start.sh` / `start.bat` |
 
 ### Python 依赖
 
@@ -183,29 +212,81 @@ websockets>=14.0
 python-dotenv>=1.0.0
 ```
 
-### 部署命令
+---
+
+### 方式 A：systemd（Linux 推荐）
+
+#### 步骤 1 — 服务器侧：拉取代码 + 装依赖
 
 ```bash
-# 1. 克隆项目
 ssh admin@YOUR_SERVER_IP
+sudo mkdir -p /opt && sudo chown admin:admin /opt
 cd /opt
-sudo git clone https://github.com/rocky99261/workbuddy-proxy.git
-sudo chown -R admin:admin /opt/workbuddy-proxy
-cd /opt/workbuddy-proxy
+git clone https://github.com/rocky99261/workbuddy-proxy.git workbuddy-proxy
+# 若是 fork，替换为你的仓库地址
+cd workbuddy-proxy
 
-# 2. 安装依赖
 python3 -m venv venv
 source venv/bin/activate
-pip install -i https://mirrors.aliyun.com/pypi/simple/ -r requirements.txt
+pip install -r requirements.txt
+```
 
-# 3. 配置
+> **验证**：`python -c "import fastapi, httpx, uvicorn, jwt; print('deps OK')"` 应输出 `deps OK`。
+
+#### 步骤 2 — 生成强随机 API Key 并写入 .env
+
+```bash
+# 生成 64 字符十六进制密钥
+openssl rand -hex 32
+# 记下这个值，客户端调用时要用
+
 cp .env.example .env
-# 编辑 .env，设置 PROXY_API_KEY 和 WB_VERSION
+# 编辑 .env，把 PROXY_API_KEY= 后面填入上面生成的值
+nano .env
+```
 
-# 4. 上传 token（从本地 WorkBuddy 提取后）
-# scp data/token.json admin@YOUR_SERVER_IP:/opt/workbuddy-proxy/data/token.json
+`.env` 至少需要这一行（其他可保持默认或注释）：
 
-# 5. 创建 systemd 服务
+```env
+PROXY_API_KEY=<openssl rand -hex 32 生成的值>
+```
+
+> ⚠️ **必填**：自 2026-06-22 安全加固后，`PROXY_API_KEY` 无默认值。不设置会导致 `python server.py` 启动即退出。
+
+> **验证**：`grep PROXY_API_KEY .env` 应显示非空值。
+
+#### 步骤 3 — Windows 侧：提取 Token 并上传到服务器
+
+在装有 WorkBuddy 的 Windows 机器上：
+
+```powershell
+# 进入项目根目录（先把项目 clone 到本地，或 scp 整个目录过来）
+cd C:\path\to\workbuddy-proxy
+
+# 创建 venv 并装依赖
+python -m venv venv
+.\venv\Scripts\activate
+pip install -r requirements.txt
+pip install pywin32          # DPAPI 解密需要
+
+# 提取 token 并保存到 data/token.json
+python extract_token.py --save
+```
+
+> **验证**：`type data\token.json` 应输出 JSON，包含 `access_token` 和 `refresh_token` 字段。
+
+> **失败排查**：若 `extract_token.py` 报错，确认 WorkBuddy 已登录、`%APPDATA%\WorkBuddy\` 目录存在。详见 [docs/token-extraction.md](docs/token-extraction.md)。
+
+然后把 `data/token.json` 上传到服务器：
+
+```bash
+# 在 Windows PowerShell 中执行
+scp data/token.json admin@YOUR_SERVER_IP:/opt/workbuddy-proxy/data/token.json
+```
+
+#### 步骤 4 — 服务器侧：创建 systemd 服务并启动
+
+```bash
 sudo tee /etc/systemd/system/workbuddy-proxy.service > /dev/null << 'EOF'
 [Unit]
 Description=WorkBuddy Proxy
@@ -215,6 +296,7 @@ After=network.target
 Type=simple
 User=admin
 WorkingDirectory=/opt/workbuddy-proxy
+EnvironmentFile=/opt/workbuddy-proxy/.env
 ExecStart=/opt/workbuddy-proxy/venv/bin/python /opt/workbuddy-proxy/server.py
 Restart=on-failure
 RestartSec=5
@@ -228,12 +310,93 @@ EOF
 
 sudo systemctl daemon-reload
 sudo systemctl enable --now workbuddy-proxy
-
-# 6. 验证
-curl http://127.0.0.1:19090/health
 ```
 
-详见 [docs/deployment.md](docs/deployment.md)。
+> **验证**：
+> ```bash
+> sudo systemctl status workbuddy-proxy --no-pager      # 应为 active (running)
+> sudo journalctl -u workbuddy-proxy --since "1 min ago" --no-pager  # 应有 "Starting WorkBuddy proxy" 日志
+> curl -s http://127.0.0.1:19090/health                  # 应返回 {"status":"ok",...}
+> ```
+
+#### 步骤 5 — 端到端验证
+
+```bash
+# 用步骤 2 生成的 PROXY_API_KEY 替换 <KEY>
+curl http://127.0.0.1:19090/v1/chat/completions \
+  -H "Authorization: Bearer <KEY>" \
+  -H "Content-Type: application/json" \
+  -d '{"model":"deepseek-v3","messages":[{"role":"user","content":"hi"}],"max_tokens":10}'
+```
+
+应返回包含 `choices[0].message.content` 的 JSON。若返回 401，检查 `PROXY_API_KEY` 是否与 `.env` 一致；若返回 500 且日志显示 token 错误，回到步骤 3 重新提取 token。
+
+---
+
+### 方式 B：Docker Compose
+
+#### 步骤 1 — 准备 .env 和 token
+
+```bash
+git clone <your-repo-or-upstream> workbuddy-proxy
+cd workbuddy-proxy
+
+cp .env.example .env
+# 编辑 .env：
+#   PROXY_API_KEY=<openssl rand -hex 32>
+nano .env
+
+# 把从 Windows 提取的 token.json 放到 ./data/token.json
+mkdir -p data
+scp admin@windows-host:/path/to/token.json data/token.json
+```
+
+#### 步骤 2 — 构建并启动
+
+```bash
+docker compose up -d --build
+```
+
+> **说明**：Dockerfile 已配置非 root 用户（`appuser`, UID 1000）运行，且不再 bake 默认 API Key。`PROXY_API_KEY` 必须通过 `.env` 注入，否则容器启动即退出。
+
+> **验证**：
+> ```bash
+> docker compose ps                       # 应为 running
+> docker compose logs --tail 20 wb-proxy  # 查看启动日志
+> curl -s http://127.0.0.1:19090/health
+> ```
+
+#### 步骤 3 — 端到端验证
+
+同 [方式 A 步骤 5](#步骤-5--端到端验证)。
+
+---
+
+### 方式 C：PM2（跨平台）
+
+```bash
+# 先完成 .env 配置和 token 上传（同方式 A 步骤 2-3）
+npm install -g pm2
+pm2 start ecosystem.config.cjs
+pm2 save
+pm2 startup    # 按提示执行返回的命令，实现开机自启
+```
+
+> **验证**：`pm2 logs workbuddy-proxy --lines 20`
+
+---
+
+### 方式 D：裸脚本（本地调试）
+
+```bash
+# Linux/macOS
+./start.sh
+
+# Windows
+start.bat
+```
+
+脚本会自动加载 `.env`、检查依赖、首次运行时尝试 CDP 提取 token。若 `PROXY_API_KEY` 未设置会直接报错退出。
 
 ---
 
@@ -247,7 +410,7 @@ curl http://127.0.0.1:19090/health
   - name: WorkBuddy
     base-url: http://127.0.0.1:19090/v1
     api-key-entries:
-      - api-key: YOUR_WB_API_KEY
+      - api-key: YOUR_WB_API_KEY       # 与 .env 中的 PROXY_API_KEY 一致
     models:
       - name: deepseek-v3
         alias: DeepSeek-V3
@@ -269,6 +432,44 @@ curl http://127.0.0.1:19090/health
 
 ---
 
+## 客户端接入示例
+
+### Claude Code
+
+```bash
+export ANTHROPIC_BASE_URL=http://YOUR_SERVER_IP:19090
+export ANTHROPIC_API_KEY=YOUR_WB_API_KEY
+claude
+```
+
+### OpenCode
+
+```bash
+# 在 opencode.json 中配置
+{
+  "provider": {
+    "workbuddy": {
+      "type": "openai-compatible",
+      "baseURL": "http://YOUR_SERVER_IP:19090/v1",
+      "apiKey": "YOUR_WB_API_KEY",
+      "models": {
+        "deepseek-v3": { "name": "DeepSeek V3" },
+        "glm-5.2": { "name": "GLM 5.2" }
+      }
+    }
+  }
+}
+```
+
+### Cherry Studio / ChatGPT-Next-Web
+
+在客户端设置中添加 OpenAI 兼容 provider：
+- **API Base**: `http://YOUR_SERVER_IP:19090/v1`
+- **API Key**: `YOUR_WB_API_KEY`
+- **模型**: 从 `/v1/models` 端点获取，或手动填入上表中的模型 ID
+
+---
+
 ## 运维管理
 
 ### 服务管理
@@ -283,15 +484,18 @@ sudo journalctl -u workbuddy-proxy --since today  # 今日日志
 
 ### 配置修改
 
-编辑 `/opt/workbuddy-proxy/.env`：
+编辑 `/opt/workbuddy-proxy/.env`，修改后重启服务生效：
 
-| 变量 | 默认值 | 说明 |
-|------|--------|------|
-| `PROXY_PORT` | `19090` | 监听端口 |
-| `PROXY_API_KEY` | `wb-proxy-key` | 客户端认证密钥 |
-| `WB_VERSION` | 自动检测 | WorkBuddy 版本号（User-Agent 用） |
-| `WB_TIMEOUT` | `120` | 普通模型超时（秒） |
-| `WB_REASONING_TIMEOUT` | `300` | 推理模型超时（秒） |
+| 变量 | 默认值 | 必填 | 说明 |
+|------|--------|------|------|
+| `PROXY_PORT` | `19090` | 否 | 监听端口 |
+| `PROXY_API_KEY` | （无） | **是** | 客户端认证密钥，建议 ≥32 字符。未设置则启动失败 |
+| `WB_VERSION` | 自动检测 | 否 | WorkBuddy 版本号（User-Agent 用） |
+| `WB_TIMEOUT` | `120` | 否 | 普通模型超时（秒） |
+| `WB_REASONING_TIMEOUT` | `300` | 否 | 推理模型超时（秒） |
+| `WB_TOKEN` | （从 token.json 读） | 否 | 手动指定 access token |
+| `WB_REFRESH_TOKEN` | （从 token.json 读） | 否 | 手动指定 refresh token |
+| `CDP_URL` | `http://127.0.0.1:9222` | 否 | WorkBuddy 调试端口（CDP 提取用） |
 
 ### 内存监控
 
@@ -300,19 +504,30 @@ sudo systemctl status workbuddy-proxy | grep Memory
 # Memory: 32.6M (high: 120.0M max: 150.0M)
 ```
 
+### Token 续期监控
+
+```bash
+# 查看当前 token 剩余有效期
+sudo journalctl -u workbuddy-proxy | grep "expires in" | tail -1
+# 示例: Token valid, expires in 303.5h
+```
+
 ---
 
 ## 故障排查
 
 | 症状 | 原因 | 解决方案 |
 |------|------|---------|
-| `health` 返回 `degraded` | token 过期或缺失 | 重新提取 token 并上传 |
-| 401 Unauthorized | token 无效或过期 | 检查 `data/token.json`，重启服务 |
+| `python server.py` 启动即退出，日志显示 `PROXY_API_KEY is not set` | 未配置 API Key | 在 `.env` 中设置 `PROXY_API_KEY=<openssl rand -hex 32>` |
+| `health` 返回 `degraded` | token 过期或缺失 | 重新提取 token 并上传到 `data/token.json`，重启服务 |
+| 401 Unauthorized（客户端调 proxy） | `PROXY_API_KEY` 不匹配 | 检查客户端的 `Authorization: Bearer` 值是否与 `.env` 一致 |
+| 401 Unauthorized（proxy 调上游） | WorkBuddy token 无效或过期 | 检查 `data/token.json`，重启服务触发续期；仍失败则重新提取 |
 | 429 Rate Limit | 请求过于频繁 | 等待一段时间或降低并发 |
 | 500 Internal Error | 上游 API 异常 | 查看日志，通常是临时问题 |
 | Unexpected eof | proxy 崩溃或重启中 | 查看日志，`systemctl restart` |
 | 模型返回 "only available for authorized users" | 需要企业授权 | 换其他可用模型 |
 | 混元模型在 Claude Code 中逐字显示 | 上游 SSE chunk 粒度小 | 正常现象，不影响功能 |
+| Docker 容器启动即退出 | `.env` 未挂载或 `PROXY_API_KEY` 为空 | 确认 `.env` 存在且包含 `PROXY_API_KEY` |
 
 ---
 
@@ -321,18 +536,19 @@ sudo systemctl status workbuddy-proxy | grep Memory
 ```
 .
 ├── README.md                   # 本文件
-├── agent.md                    # AI Agent 操作指南
+├── agent.md                    # AI Agent 操作指南 + 变更历史
 ├── server.py                   # 主服务（FastAPI，核心代码）
 ├── requirements.txt            # Python 依赖
-├── .env.example                # 配置模板
-├── Dockerfile                  # Docker 构建文件
+├── .env.example                # 配置模板（PROXY_API_KEY 必填）
+├── Dockerfile                  # Docker 构建文件（非 root 运行）
 ├── docker-compose.yml          # Docker Compose 配置
 ├── ecosystem.config.cjs        # PM2 配置
 ├── extract_token.py            # CDP 方式提取 Token（旧版 WorkBuddy）
 ├── extract_token_remote.py     # 远程 CDP 提取 Token
 ├── get_token.py                # 一键提取工具（macOS 为主）
-├── start.sh / start.bat        # 启动脚本
-├── data/                       # Token 文件目录
+├── start.sh / start.bat        # 启动脚本（自动加载 .env）
+├── setup.bat                   # Windows 一次性环境初始化
+├── data/                       # Token 文件目录（运行时生成）
 ├── tests/                      # 测试
 ├── MODEL_ANALYSIS.md           # 模型可用性测试报告
 └── docs/
@@ -352,12 +568,14 @@ sudo systemctl status workbuddy-proxy | grep Memory
 3. **混元/Kimi 模型在部分客户端中逐字显示** — 上游 API 每个 SSE 事件只吐 1-2 个中文字符
 4. **Token 提取需要 Windows** — 加密基于 DPAPI，只能在安装了 WorkBuddy 的 Windows 用户下解密
 5. **推理模型自动注入 reasoning 参数** — proxy 会自动给 `REASONING_MODELS` 集合中的模型添加 `reasoning.effort: medium`，不需要客户端侧处理
+6. **ToS 灰区** — proxy 伪装 WorkBuddy IDE 的请求头（`X-IDE-Type`、`User-Agent`）调用上游 API。腾讯可能检测/封禁，自用风险自担
+7. **无内置 TLS** — proxy 明文监听 `0.0.0.0:19090`。生产环境应通过 Caddy/nginx 反代加 HTTPS
 
 ---
 
 ## 自定义补丁
 
-对上游 `server.py` 做了两处修改：
+对上游 `server.py` 做了以下修改：
 
 ### 1. 扩展 REASONING_MODELS
 
@@ -383,8 +601,20 @@ if model in REASONING_MODELS:
 access_token = await token_mgr.get_token()
 ```
 
+### 3. 安全加固（2026-06-22）
+
+- `_is_expired()` 解码失败由返回 `False` 改为 `True`（修复坏 token 永不刷新的 bug）
+- API key 比较由 `!=` 改为 `hmac.compare_digest`（防时序攻击）
+- `PROXY_API_KEY` 移除弱默认值 `wb-proxy-key`，启动时空值即退出
+- Dockerfile 改为非 root 用户运行、不再 bake 默认 key
+- 启动日志只显示 key 的前 4 + 后 4 字符，避免完整泄漏
+
+详见 [agent.md](agent.md) 的「变更历史」小节。
+
 ---
 
 ## 许可证
 
 上游项目：[MIT License](https://github.com/rocky99261/workbuddy-proxy)
+
+本仓库自定义部分未单独声明许可证（继承上游 MIT 假设）。如有疑问请提交 issue。

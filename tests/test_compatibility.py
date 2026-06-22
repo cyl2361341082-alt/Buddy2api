@@ -47,10 +47,12 @@ except ImportError:
     sys.exit("缺少依赖: pip install pyjwt")
 
 
-PROXY_URL = "http://127.0.0.1:19090"
-PROXY_API_KEY = "wb-proxy-key"
-CDP_URL = "http://127.0.0.1:9222"
-WB_API_BASE = "https://copilot.tencent.com"
+PROXY_URL = os.getenv("PROXY_URL", "http://127.0.0.1:19090")
+PROXY_API_KEY = os.getenv("PROXY_API_KEY", "")
+if not PROXY_API_KEY:
+    sys.exit("PROXY_API_KEY 未设置：export PROXY_API_KEY=<your-key> 或写入 .env")
+CDP_URL = os.getenv("CDP_URL", "http://127.0.0.1:9222")
+WB_API_BASE = os.getenv("WB_API_BASE", "https://copilot.tencent.com")
 
 MODELS_TO_TEST = [
     "deepseek-v3",

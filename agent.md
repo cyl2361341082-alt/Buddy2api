@@ -107,3 +107,36 @@ ssh admin@YOUR_SERVER_IP 'sudo systemctl restart cliproxyapi.service'
 - **内存**: ~890MB（部署新服务需注意）
 - **磁盘**: 20GB
 - **部署规范**: 新服务放 app.slice，设置 MemoryMax/MemoryHigh，admin 用户运行
+
+## 变更历史
+
+### 2026-06-22 安全加固（破坏性变更）
+
+修复 4 处高风险问题，**升级后必须显式设置 `PROXY_API_KEY`，否则启动即退出**。
+
+| # | 文件 | 改动 | 风险 |
+|---|------|------|------|
+| 1 | `server.py:189-197` | `_is_expired()` 解码失败由返回 `False` 改为 `True`（+warning 日志） | 原 bug 会让坏 token 永不刷新，无限期发送上游 |
+| 2 | `server.py:15-17, 457` | API key 比较由 `!=` 改为 `hmac.compare_digest`（+`import hmac`） | 防时序攻击 |
+| 3 | `server.py:58, 764-774` | `PROXY_API_KEY` 默认值 `"wb-proxy-key"` → `""`；启动时空 key `sys.exit(1)`，短于 16 字符 warning；日志只显 `前4***后4` | 移除弱默认凭据 |
+| 4 | `Dockerfile` | 移除 `ENV PROXY_API_KEY=wb-proxy-key`；新增非 root `appuser`(UID 1000)+`chown /app` | 防未配置即暴露 + 容器提权 |
+| 5 | `.env.example` | `PROXY_API_KEY` 留空 + 标注"必填" + 附生成命令（openssl / PowerShell） | 文档对齐 |
+| 6 | `docker-compose.yml` | 注释说明必须通过 `.env` 注入 `PROXY_API_KEY` | 文档对齐 |
+
+**升级步骤**:
+```bash
+# 1. 生成强随机 key（任选其一）
+openssl rand -hex 32
+# PowerShell: -join ((48..57)+(97..102) | Get-Random -Count 64 | % {[char]$_})
+
+# 2. 写入 .env（若之前用旧默认值 wb-proxy-key，客户端也要同步更新）
+echo "PROXY_API_KEY=<生成的值>" >> /opt/workbuddy-proxy/.env
+
+# 3. Docker 重新构建并启动
+docker compose up -d --build
+
+# 4. 验证
+curl -s http://127.0.0.1:19090/health -H "Authorization: Bearer <生成的值>"
+```
+
+**回滚注意**: 若回滚到旧版本，旧版仍会用 `wb-proxy-key` 默认值——务必在 `.env` 显式设置 key，不要依赖默认值。

@@ -17,6 +17,21 @@ $ErrorActionPreference = "Stop"
 $env:PYTHONIOENCODING = "utf-8"
 Set-Location $PSScriptRoot
 
+# 加载 .env（若存在）
+if (Test-Path ".env") {
+    Get-Content ".env" | ForEach-Object {
+        $line = $_.Trim()
+        if ($line -and -not $line.StartsWith("#") -and $line.Contains("=")) {
+            $idx = $line.IndexOf("=")
+            $k = $line.Substring(0, $idx).Trim()
+            $v = $line.Substring($idx + 1).Trim()
+            if (-not [Environment]::GetEnvironmentVariable($k)) {
+                [Environment]::SetEnvironmentVariable($k, $v, "Process")
+            }
+        }
+    }
+}
+
 # 检查 Python
 $py = Get-Command python -ErrorAction SilentlyContinue
 if (-not $py) {
@@ -69,12 +84,25 @@ if (-not (Test-Path "data\token.json")) {
     }
 }
 
+# 校验 PROXY_API_KEY
+$apiKey = $env:PROXY_API_KEY
+if (-not $apiKey) {
+    Write-Host "[ERROR] PROXY_API_KEY 未设置，请先配置 .env 或环境变量" -ForegroundColor Red
+    Write-Host "        生成: -join ((48..57)+(97..102) | Get-Random -Count 64 | % {[char]$_})" -ForegroundColor Gray
+    Write-Host "        写入: echo 'PROXY_API_KEY=<key>' | Out-File -Append .env" -ForegroundColor Gray
+    Read-Host "按 Enter 退出"
+    exit 1
+}
+
+# 安全显示 key（前4 + 后4）
+$keyDisplay = if ($apiKey.Length -gt 8) { "$($apiKey.Substring(0,4))***$($apiKey.Substring($apiKey.Length-4))" } else { "***" }
+
 Write-Host ""
 Write-Host "==================================================" -ForegroundColor Green
 Write-Host "  WorkBuddy OpenAI-Compatible Reverse Proxy"        -ForegroundColor Green
 Write-Host "==================================================" -ForegroundColor Green
 Write-Host "  端口:    http://127.0.0.1:${Port}/v1"             -ForegroundColor White
-Write-Host "  API Key: wb-proxy-key"                             -ForegroundColor White
+Write-Host "  API Key: $keyDisplay"                             -ForegroundColor White
 Write-Host "==================================================" -ForegroundColor Green
 Write-Host "  按 Ctrl+C 停止服务"                                -ForegroundColor Gray
 Write-Host ""

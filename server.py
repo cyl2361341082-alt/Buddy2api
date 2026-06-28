@@ -606,16 +606,54 @@ async def _stream_response(
                 return
 
             done_sent = False
+            think_buf = ""
+            think_emitted = False
+            think_closed = False
             async for line in resp.aiter_lines():
-                if line.startswith("data: "):
-                    if line == "data: [DONE]":
-                        done_sent = True
-                    else:
+                if not line.startswith("data: "):
+                    if line.strip():
                         has_content = True
-                    yield line + "\n\n"
-                elif line.strip():
-                    has_content = True
                     yield f"data: {line}\n\n"
+                    continue
+                if line == "data: [DONE]":
+                    # Flush remaining thinking block before DONE
+                    if think_buf and not think_closed:
+                        think_closed = True
+                        close_chunk = json.dumps({"choices":[{"index":0,"delta":{"content":"</think>\n"},"finish_reason":None}]})
+                        yield f"data: {close_chunk}\n\n"
+                        think_buf = ""
+                    done_sent = True
+                    yield line + "\n\n"
+                    continue
+
+                has_content = True
+                # Parse chunk to handle reasoning_content
+                try:
+                    chunk = json.loads(line.removeprefix("data: "))
+                    choice = chunk.get("choices", [{}])[0]
+                    delta = choice.get("delta", {})
+                    rc = delta.get("reasoning_content") or ""
+                    content = delta.get("content") or ""
+
+                    if rc:
+                        # Accumulate thinking content
+                        if not think_emitted:
+                            think_emitted = True
+                            delta["content"] = "<think>\n" + rc
+                        else:
+                            delta["content"] = rc
+                        delta.pop("reasoning_content", None)
+                        yield f"data: {json.dumps(chunk)}\n\n"
+                    elif content and think_emitted and not think_closed:
+                        # Close thinking block, then emit content
+                        think_closed = True
+                        close_content = "</think>\n" + content
+                        close_chunk = json.dumps({"choices":[{"index":0,"delta":{"content":close_content},"finish_reason":None}]})
+                        yield f"data: {close_chunk}\n\n"
+                    else:
+                        yield line + "\n\n"
+                except (json.JSONDecodeError, KeyError):
+                    yield line + "\n\n"
 
             elapsed = time.monotonic() - t_start
 
@@ -656,6 +694,7 @@ async def _non_stream_response(
         headers = _build_headers(access_token)
 
         collected_content = ""
+        collected_reasoning = ""
         tool_calls_map: dict[int, dict] = {}
         finish_reason = "stop"
         resp_model = model
@@ -692,6 +731,7 @@ async def _non_stream_response(
                     delta = choice.get("delta", {})
 
                     collected_content += delta.get("content") or ""
+                    collected_reasoning += delta.get("reasoning_content") or ""
 
                     for tc in delta.get("tool_calls") or []:
                         idx = tc.get("index", 0)
@@ -733,7 +773,10 @@ async def _non_stream_response(
         compl_t = usage.get("completion_tokens", "?")
         log.info(f"[{model}] non-stream {elapsed:.1f}s  prompt={prompt_t} completion={compl_t}")
 
-        message: dict = {"role": "assistant", "content": collected_content or None}
+        final_content = collected_content
+        if collected_reasoning:
+            final_content = f"<think>\n{collected_reasoning}</think>\n{collected_content}"
+        message: dict = {"role": "assistant", "content": final_content or None}
         if tool_calls_map:
             message["tool_calls"] = [tool_calls_map[i] for i in sorted(tool_calls_map)]
 

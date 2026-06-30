@@ -101,6 +101,13 @@ HEADERS_TEMPLATE = {
 
 REASONING_MODELS = {"deepseek-r1", "deepseek-r1-0528-lkeap", "hunyuan-2.0-thinking-ioa", "hunyuan-2.0-thinking", "hy3-preview", "kimi-k2.6", "kimi-k2.6-ioa", "kimi-k2.7", "deepseek-v4-pro", "glm-5.2"}
 DEFAULT_TIMEOUT = int(os.getenv("WB_TIMEOUT", "120"))
+
+# WorkBuddy prepends "Thought: Xms\n" to each reasoning chunk — strip it
+_THOUGHT_RE = re.compile(r"^Thought:\s*\d+ms\s*\n", re.MULTILINE)
+
+
+def _clean_reasoning(text: str) -> str:
+    return _THOUGHT_RE.sub("", text)
 REASONING_TIMEOUT = int(os.getenv("WB_REASONING_TIMEOUT", "300"))
 
 
@@ -519,12 +526,12 @@ def _timeout_for(model: str) -> float:
 
 
 async def _upstream_stream(url: str, headers: dict, body: dict, timeout: float):
-    """Open a streaming connection to upstream; yields (resp, None) or (None, error_str)."""
+    """Open a streaming connection to upstream; returns resp or None on failure."""
     try:
-        req = http_pool.build_request("POST", url, headers=headers, json=body)
+        req = http_pool.build_request("POST", url, headers=headers, json=body, timeout=timeout)
         resp = await http_pool.send(req, stream=True)
         return resp
-    except httpx.TimeoutException:
+    except (httpx.TimeoutException, httpx.ConnectError, httpx.NetworkError, httpx.RemoteProtocolError):
         return None
 
 
@@ -589,7 +596,6 @@ async def _stream_response(
 
         try:
             if resp.status_code == 401:
-                await resp.aclose()
                 log.warning(f"[{model}] Got 401, refreshing token...")
                 await token_mgr.refresh()
                 if attempt < max_attempts:
@@ -600,39 +606,59 @@ async def _stream_response(
 
             if resp.status_code != 200:
                 error_body = await resp.aread()
-                log.error(f"[{model}] Upstream {resp.status_code}: {error_body.decode()[:200]}")
-                yield f"data: {json.dumps({'error': error_body.decode()})}\n\n"
+                error_text = error_body.decode("utf-8", errors="replace")
+                log.error(f"[{model}] Upstream {resp.status_code}: {error_text[:200]}")
+                yield f"data: {json.dumps({'error': error_text})}\n\n"
                 yield "data: [DONE]\n\n"
                 return
 
             done_sent = False
+            reasoning_buf = ""
             async for line in resp.aiter_lines():
                 if not line.startswith("data: "):
                     if line.strip():
                         has_content = True
-                    yield f"data: {line}\n\n"
+                    yield line + "\n\n"
                     continue
                 if line == "data: [DONE]":
                     done_sent = True
+                    if reasoning_buf:
+                        buf_chunk = {"choices": [{"index": 0, "delta": {"reasoning_content": reasoning_buf}}]}
+                        yield f"data: {json.dumps(buf_chunk)}\n\n"
                     yield line + "\n\n"
                     continue
 
                 has_content = True
-                # Strip reasoning_content — clients don't understand it
                 try:
                     chunk = json.loads(line.removeprefix("data: "))
                     choice = chunk.get("choices", [{}])[0]
                     delta = choice.get("delta", {})
-                    if "reasoning_content" in delta:
-                        delta.pop("reasoning_content")
+                    rc = delta.get("reasoning_content")
+                    has_content_field = bool(delta.get("content") or delta.get("tool_calls"))
+
+                    if rc is not None:
+                        cleaned = _clean_reasoning(rc)
+                        if has_content_field and reasoning_buf:
+                            buf_chunk = {"choices": [{"index": 0, "delta": {"reasoning_content": reasoning_buf}}]}
+                            yield f"data: {json.dumps(buf_chunk)}\n\n"
+                            reasoning_buf = ""
+                        reasoning_buf += cleaned
+                        if not has_content_field:
+                            continue
+                        delta.pop("reasoning_content", None)
+
+                    if reasoning_buf:
+                        buf_chunk = {"choices": [{"index": 0, "delta": {"reasoning_content": reasoning_buf}}]}
+                        yield f"data: {json.dumps(buf_chunk)}\n\n"
+                        reasoning_buf = ""
+
                     yield f"data: {json.dumps(chunk)}\n\n"
                 except (json.JSONDecodeError, KeyError):
                     yield line + "\n\n"
 
             elapsed = time.monotonic() - t_start
 
-            if not has_content and attempt < max_attempts:
-                await resp.aclose()
+            if not has_content and not reasoning_buf and attempt < max_attempts:
                 log.warning(f"[{model}] Empty response, retrying... ({elapsed:.1f}s)")
                 await asyncio.sleep(1)
                 continue
@@ -646,7 +672,6 @@ async def _stream_response(
         except httpx.ReadTimeout:
             log.error(f"[{model}] Read timeout during stream (attempt {attempt})")
             if attempt < max_attempts:
-                await resp.aclose()
                 continue
             yield 'data: {"error":"upstream timeout"}\n\n'
             yield "data: [DONE]\n\n"
@@ -668,6 +693,7 @@ async def _non_stream_response(
         headers = _build_headers(access_token)
 
         collected_content = ""
+        collected_reasoning = ""
         tool_calls_map: dict[int, dict] = {}
         finish_reason = "stop"
         resp_model = model
@@ -682,7 +708,6 @@ async def _non_stream_response(
 
         try:
             if resp.status_code == 401:
-                await resp.aclose()
                 log.warning(f"[{model}] Got 401, refreshing token...")
                 await token_mgr.refresh()
                 if attempt < max_attempts:
@@ -692,7 +717,7 @@ async def _non_stream_response(
             if resp.status_code != 200:
                 error_body = await resp.aread()
                 raise HTTPException(status_code=resp.status_code,
-                                    detail=error_body.decode())
+                                    detail=error_body.decode("utf-8", errors="replace"))
 
             async for line in resp.aiter_lines():
                 text = line.removeprefix("data: ").strip()
@@ -704,6 +729,9 @@ async def _non_stream_response(
                     delta = choice.get("delta", {})
 
                     collected_content += delta.get("content") or ""
+                    rc = delta.get("reasoning_content")
+                    if rc:
+                        collected_reasoning += _clean_reasoning(rc)
 
                     for tc in delta.get("tool_calls") or []:
                         idx = tc.get("index", 0)
@@ -732,10 +760,15 @@ async def _non_stream_response(
                 except (json.JSONDecodeError, IndexError, KeyError):
                     pass
 
+        except httpx.ReadTimeout:
+            log.error(f"[{model}] Read timeout during non-stream (attempt {attempt})")
+            if attempt < max_attempts:
+                continue
+            raise HTTPException(status_code=504, detail="Upstream read timeout")
         finally:
             await resp.aclose()
 
-        if not collected_content and not tool_calls_map and attempt < max_attempts:
+        if not collected_content and not collected_reasoning and not tool_calls_map and attempt < max_attempts:
             log.warning(f"[{model}] Empty response, retrying...")
             await asyncio.sleep(1)
             continue
@@ -746,6 +779,8 @@ async def _non_stream_response(
         log.info(f"[{model}] non-stream {elapsed:.1f}s  prompt={prompt_t} completion={compl_t}")
 
         message: dict = {"role": "assistant", "content": collected_content or None}
+        if collected_reasoning:
+            message["reasoning_content"] = collected_reasoning
         if tool_calls_map:
             message["tool_calls"] = [tool_calls_map[i] for i in sorted(tool_calls_map)]
 

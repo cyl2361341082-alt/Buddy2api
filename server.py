@@ -58,6 +58,12 @@ PROXY_PORT = int(os.getenv("PROXY_PORT", "19090"))
 PROXY_API_KEY = os.getenv("PROXY_API_KEY", "").strip()
 WB_API_BASE = os.getenv("WB_API_BASE", "https://copilot.tencent.com")
 CDP_URL = os.getenv("CDP_URL", "http://127.0.0.1:9222")
+WB_NORMALIZE_MESSAGES = os.getenv("WB_NORMALIZE_MESSAGES", "1").strip().lower() not in {"0", "false", "no", "off"}
+WB_DEBUG_REQUESTS = os.getenv("WB_DEBUG_REQUESTS", "").strip().lower() in {"1", "true", "yes", "on"}
+WB_MAX_PROMPT_CHARS = int(os.getenv("WB_MAX_PROMPT_CHARS", "90000"))
+WB_MAX_MESSAGES = int(os.getenv("WB_MAX_MESSAGES", "80"))
+WB_MAX_SINGLE_MESSAGE_CHARS = int(os.getenv("WB_MAX_SINGLE_MESSAGE_CHARS", "30000"))
+WB_KEEP_SYSTEM_CHARS = int(os.getenv("WB_KEEP_SYSTEM_CHARS", "30000"))
 
 
 def _detect_wb_version() -> str:
@@ -108,6 +114,242 @@ _THOUGHT_RE = re.compile(r"^Thought:\s*\d+ms\s*\n", re.MULTILINE)
 
 def _clean_reasoning(text: str) -> str:
     return _THOUGHT_RE.sub("", text)
+
+
+def _is_text_part(part: object) -> bool:
+    if isinstance(part, str):
+        return True
+    if not isinstance(part, dict):
+        return True
+    part_type = part.get("type")
+    if part_type in {None, "text", "input_text"}:
+        return "text" in part or "content" in part or "value" in part
+    return False
+
+
+def _part_to_text(part: object) -> str:
+    if isinstance(part, str):
+        return part
+    if not isinstance(part, dict):
+        return str(part)
+    for key in ("text", "content", "value"):
+        val = part.get(key)
+        if isinstance(val, str):
+            return val
+        if isinstance(val, list) and all(_is_text_part(p) for p in val):
+            return "\n".join(_part_to_text(p) for p in val if _part_to_text(p))
+    return json.dumps(part, ensure_ascii=False, separators=(",", ":"))
+
+
+def _normalize_content(content: object) -> object:
+    """Flatten OpenAI multipart text content into plain strings for WorkBuddy.
+
+    OpenCode/AI SDK commonly sends content as [{type: "text", text: "..."}].
+    Some WorkBuddy routes accept the request but ignore multipart content, which
+    makes the model appear to have no project/context. Keep multimodal payloads
+    unchanged so vision models can still receive image parts.
+    """
+    if isinstance(content, list) and all(_is_text_part(part) for part in content):
+        return "\n".join(text for text in (_part_to_text(part) for part in content) if text)
+    return content
+
+
+def _normalize_messages(messages: object) -> object:
+    if not isinstance(messages, list):
+        return messages
+
+    normalized = []
+    changed = False
+    for msg in messages:
+        if not isinstance(msg, dict):
+            normalized.append(msg)
+            continue
+
+        new_msg = dict(msg)
+        role = new_msg.get("role")
+        if role == "developer":
+            new_msg["role"] = "system"
+            changed = True
+        elif role == "tool":
+            tool_name = new_msg.get("name") or new_msg.get("tool_call_id") or "tool"
+            new_msg["role"] = "user"
+            new_msg["content"] = f"Tool result ({tool_name}):\n{_normalize_content(new_msg.get('content', ''))}"
+            new_msg.pop("tool_call_id", None)
+            changed = True
+
+        if "content" in new_msg:
+            old_content = new_msg["content"]
+            new_content = _normalize_content(old_content)
+            if new_content is not old_content:
+                changed = True
+            new_msg["content"] = new_content
+
+        normalized.append(new_msg)
+
+    if changed:
+        log.info("Normalized OpenAI/OpenCode message format for WorkBuddy compatibility")
+    return normalized
+
+
+def _content_chars(content: object) -> int:
+    if isinstance(content, str):
+        return len(content)
+    return len(json.dumps(content, ensure_ascii=False))
+
+
+def _message_chars(msg: object) -> int:
+    if not isinstance(msg, dict):
+        return len(str(msg))
+    return len(str(msg.get("role", ""))) + _content_chars(msg.get("content", ""))
+
+
+def _shorten_text(text: str, limit: int, label: str = "message") -> str:
+    if limit <= 0:
+        return ""
+    if len(text) <= limit:
+        return text
+    marker = f"\n\n[Buddy2api truncated {len(text) - limit} chars from this {label} to fit WorkBuddy upstream limits.]\n\n"
+    if limit <= len(marker) + 20:
+        return text[:limit]
+    head_len = max(1, int((limit - len(marker)) * 0.6))
+    tail_len = max(1, limit - len(marker) - head_len)
+    return text[:head_len] + marker + text[-tail_len:]
+
+
+def _shorten_message(msg: dict, limit: int) -> dict:
+    new_msg = dict(msg)
+    content = new_msg.get("content", "")
+    if isinstance(content, str):
+        new_msg["content"] = _shorten_text(content, limit, "message")
+    else:
+        serialized = json.dumps(content, ensure_ascii=False)
+        new_msg["content"] = _shorten_text(serialized, limit, "non-text message")
+    return new_msg
+
+
+def _trim_messages_for_upstream(messages: object) -> object:
+    if not isinstance(messages, list) or WB_MAX_PROMPT_CHARS <= 0:
+        return messages
+
+    original_count = len(messages)
+    original_chars = _estimate_message_chars(messages)
+    if original_count <= WB_MAX_MESSAGES and original_chars <= WB_MAX_PROMPT_CHARS:
+        return messages
+
+    max_messages = max(1, WB_MAX_MESSAGES)
+    system_budget = max(0, min(WB_KEEP_SYSTEM_CHARS, WB_MAX_PROMPT_CHARS // 2))
+    total_budget = max(1, WB_MAX_PROMPT_CHARS)
+    single_limit = max(1000, min(WB_MAX_SINGLE_MESSAGE_CHARS, total_budget))
+
+    system_msgs = [m for m in messages if isinstance(m, dict) and m.get("role") == "system"]
+    non_system_msgs = [m for m in messages if not (isinstance(m, dict) and m.get("role") == "system")]
+
+    kept_system = []
+    used = 0
+    for msg in system_msgs:
+        if len(kept_system) >= max_messages - 1 or used >= system_budget:
+            break
+        remain = max(0, system_budget - used)
+        limit = min(single_limit, remain)
+        if limit <= 0:
+            break
+        candidate = _shorten_message(msg, limit) if _message_chars(msg) > limit else dict(msg)
+        kept_system.append(candidate)
+        used += _message_chars(candidate)
+
+    remaining_budget = max(1, total_budget - used)
+    remaining_slots = max(1, max_messages - len(kept_system))
+    kept_recent_reversed = []
+    recent_used = 0
+
+    for msg in reversed(non_system_msgs):
+        if len(kept_recent_reversed) >= remaining_slots:
+            break
+        if not isinstance(msg, dict):
+            continue
+        msg_limit = min(single_limit, remaining_budget)
+        candidate = _shorten_message(msg, msg_limit) if _message_chars(msg) > msg_limit else dict(msg)
+        candidate_chars = _message_chars(candidate)
+        if recent_used + candidate_chars > remaining_budget:
+            if not kept_recent_reversed:
+                last_limit = max(1000, remaining_budget)
+                candidate = _shorten_message(msg, last_limit)
+                kept_recent_reversed.append(candidate)
+            continue
+        kept_recent_reversed.append(candidate)
+        recent_used += candidate_chars
+
+    kept_recent = list(reversed(kept_recent_reversed))
+    result = kept_system + kept_recent
+    trimmed_count = original_count - len(result)
+    result_chars = _estimate_message_chars(result)
+
+    notice = {
+        "role": "system",
+        "content": (
+            f"Buddy2api trimmed the upstream request from {original_count} messages / "
+            f"{original_chars} chars to {len(result)} messages / {result_chars} chars. "
+            f"Old middle conversation turns were omitted to avoid WorkBuddy HTTP 400."
+        ),
+    }
+    if trimmed_count > 0 or result_chars < original_chars:
+        insert_at = len(kept_system)
+        result.insert(insert_at, notice)
+
+    while _estimate_message_chars(result) > total_budget and len(result) > 1:
+        drop_idx = len(kept_system) + 1 if len(result) > len(kept_system) + 2 else 0
+        result.pop(drop_idx)
+
+    log.warning(
+        "Trimmed upstream messages: count %s -> %s, chars %s -> %s",
+        original_count,
+        len(result),
+        original_chars,
+        _estimate_message_chars(result),
+    )
+    return result
+
+
+def _estimate_message_chars(messages: object) -> int:
+    if not isinstance(messages, list):
+        return 0
+    total = 0
+    for msg in messages:
+        if isinstance(msg, dict):
+            content = msg.get("content", "")
+            if isinstance(content, str):
+                total += len(content)
+            else:
+                total += len(json.dumps(content, ensure_ascii=False))
+    return total
+
+
+def _estimate_tokens(chars: int) -> int:
+    return 0 if chars <= 0 else max(1, (chars + 3) // 4)
+
+
+def _estimate_prompt_tokens(body: dict) -> int:
+    message_chars = _estimate_message_chars(body.get("messages", []))
+    tools_chars = len(json.dumps(body.get("tools", []), ensure_ascii=False)) if body.get("tools") else 0
+    return _estimate_tokens(message_chars + tools_chars)
+
+
+def _log_request_summary(body: dict, model: str):
+    if not WB_DEBUG_REQUESTS:
+        return
+    messages = body.get("messages", [])
+    roles = [m.get("role", "?") for m in messages if isinstance(m, dict)] if isinstance(messages, list) else []
+    log.info(
+        "Request summary: model=%s stream=%s messages=%s roles=%s chars=%s tools=%s",
+        model,
+        body.get("stream", False),
+        len(messages) if isinstance(messages, list) else "?",
+        roles,
+        _estimate_message_chars(messages),
+        len(body.get("tools", []) or []),
+    )
+
+
 REASONING_TIMEOUT = int(os.getenv("WB_REASONING_TIMEOUT", "300"))
 
 
@@ -504,6 +746,8 @@ async def list_models(request: Request):
                 "created": 1700000000,
                 "owned_by": "workbuddy",
                 "name": f"{display_name} (Cursor)",
+                "context_length": 128000,
+                "max_context_length": 128000,
             })
 
     # Then: add original WB models (for non-Cursor clients like OpenClaw)
@@ -516,6 +760,8 @@ async def list_models(request: Request):
                 "created": 1700000000,
                 "owned_by": "workbuddy",
                 "name": m["name"],
+                "context_length": 128000,
+                "max_context_length": 128000,
             })
 
     return {"object": "list", "data": data}
@@ -523,6 +769,19 @@ async def list_models(request: Request):
 
 def _timeout_for(model: str) -> float:
     return REASONING_TIMEOUT if model in REASONING_MODELS else DEFAULT_TIMEOUT
+
+
+def _stream_sse_error(message: str, error_type: str = "upstream_error", code: str = "") -> str:
+    """Build an OpenAI-compatible SSE error + [DONE] pair."""
+    err = json.dumps({"error": {"message": message, "type": error_type, "code": code or error_type}})
+    return f"data: {err}\n\ndata: [DONE]\n\n"
+
+
+def _openai_error_response(status_code: int, message: str, error_type: str = "upstream_error", code: str = "") -> JSONResponse:
+    return JSONResponse(
+        status_code=status_code,
+        content={"error": {"message": message, "type": error_type, "code": code or error_type}},
+    )
 
 
 async def _upstream_stream(url: str, headers: dict, body: dict, timeout: float):
@@ -548,8 +807,13 @@ async def chat_completions(request: Request):
         log.info(f"[Model] Mapped: {raw_model} → {model}")
 
     wb_body = {k: v for k, v in body.items() if k != "stream"}
+    if WB_NORMALIZE_MESSAGES and "messages" in wb_body:
+        wb_body["messages"] = _normalize_messages(wb_body["messages"])
+    if "messages" in wb_body:
+        wb_body["messages"] = _trim_messages_for_upstream(wb_body["messages"])
     wb_body["stream"] = True
     wb_body["model"] = model
+    _log_request_summary(wb_body, model)
 
     # Auto-inject reasoning for thinking models
     if model in REASONING_MODELS:
@@ -579,19 +843,24 @@ async def _stream_response(
     url: str, body: dict, model: str, timeout: float
 ) -> AsyncGenerator[str, None]:
     max_attempts = 2
+    prompt_count_est = _estimate_prompt_tokens(body)
     for attempt in range(1, max_attempts + 1):
         access_token = await token_mgr.get_token()
         headers = _build_headers(access_token)
         t_start = time.monotonic()
+        stream_id = f"chatcmpl-{uuid.uuid4().hex[:12]}"
+        created = int(time.time())
         has_content = False
+        usage_seen = False
+        out_chars = 0
+        think_chars = 0
 
         resp = await _upstream_stream(url, headers, body, timeout)
         if resp is None:
             log.error(f"[{model}] Upstream timeout (attempt {attempt})")
             if attempt < max_attempts:
                 continue
-            yield 'data: {"error":"upstream timeout"}\n\n'
-            yield "data: [DONE]\n\n"
+            yield _stream_sse_error("upstream timeout", error_type="server_error", code="timeout")
             return
 
         try:
@@ -600,16 +869,14 @@ async def _stream_response(
                 await token_mgr.refresh()
                 if attempt < max_attempts:
                     continue
-                yield 'data: {"error":"authentication failed"}\n\n'
-                yield "data: [DONE]\n\n"
+                yield _stream_sse_error("authentication failed", error_type="invalid_request_error", code="401")
                 return
 
             if resp.status_code != 200:
                 error_body = await resp.aread()
                 error_text = error_body.decode("utf-8", errors="replace")
                 log.error(f"[{model}] Upstream {resp.status_code}: {error_text[:200]}")
-                yield f"data: {json.dumps({'error': error_text})}\n\n"
-                yield "data: [DONE]\n\n"
+                yield _stream_sse_error(f"upstream returned {resp.status_code}", error_type="upstream_error", code=str(resp.status_code))
                 return
 
             done_sent = False
@@ -623,23 +890,41 @@ async def _stream_response(
                 if line == "data: [DONE]":
                     done_sent = True
                     if reasoning_buf:
-                        buf_chunk = {"choices": [{"index": 0, "delta": {"reasoning_content": reasoning_buf}}]}
+                        think_chars += len(reasoning_buf)
+                        buf_chunk = {"id": stream_id, "object": "chat.completion.chunk", "created": created, "model": model, "choices": [{"index": 0, "delta": {"reasoning_content": reasoning_buf}}]}
                         yield f"data: {json.dumps(buf_chunk)}\n\n"
+                    if not usage_seen:
+                        completion_count = _estimate_tokens(out_chars + think_chars)
+                        usage_chunk = {"id": stream_id, "object": "chat.completion.chunk", "created": created, "model": model, "choices": [], "usage": {"prompt_tokens": prompt_count_est, "completion_tokens": completion_count, "total_tokens": prompt_count_est + completion_count}}
+                        yield f"data: {json.dumps(usage_chunk)}\n\n"
                     yield line + "\n\n"
                     continue
 
                 has_content = True
                 try:
                     chunk = json.loads(line.removeprefix("data: "))
-                    choice = chunk.get("choices", [{}])[0]
+                    chunk.setdefault("id", stream_id)
+                    chunk.setdefault("object", "chat.completion.chunk")
+                    chunk.setdefault("created", created)
+                    chunk.setdefault("model", model)
+                    if chunk.get("usage"):
+                        usage_seen = True
+                    choices = chunk.get("choices") or []
+                    if not choices:
+                        yield f"data: {json.dumps(chunk)}\n\n"
+                        continue
+                    choice = choices[0]
                     delta = choice.get("delta", {})
+                    content_piece = delta.get("content") or ""
+                    out_chars += len(content_piece)
                     rc = delta.get("reasoning_content")
-                    has_content_field = bool(delta.get("content") or delta.get("tool_calls"))
+                    has_content_field = bool(content_piece or delta.get("tool_calls"))
 
                     if rc is not None:
                         cleaned = _clean_reasoning(rc)
                         if has_content_field and reasoning_buf:
-                            buf_chunk = {"choices": [{"index": 0, "delta": {"reasoning_content": reasoning_buf}}]}
+                            think_chars += len(reasoning_buf)
+                            buf_chunk = {"id": stream_id, "object": "chat.completion.chunk", "created": created, "model": model, "choices": [{"index": 0, "delta": {"reasoning_content": reasoning_buf}}]}
                             yield f"data: {json.dumps(buf_chunk)}\n\n"
                             reasoning_buf = ""
                         reasoning_buf += cleaned
@@ -648,7 +933,8 @@ async def _stream_response(
                         delta.pop("reasoning_content", None)
 
                     if reasoning_buf:
-                        buf_chunk = {"choices": [{"index": 0, "delta": {"reasoning_content": reasoning_buf}}]}
+                        think_chars += len(reasoning_buf)
+                        buf_chunk = {"id": stream_id, "object": "chat.completion.chunk", "created": created, "model": model, "choices": [{"index": 0, "delta": {"reasoning_content": reasoning_buf}}]}
                         yield f"data: {json.dumps(buf_chunk)}\n\n"
                         reasoning_buf = ""
 
@@ -664,6 +950,14 @@ async def _stream_response(
                 continue
 
             if not done_sent:
+                if reasoning_buf:
+                    think_chars += len(reasoning_buf)
+                    buf_chunk = {"id": stream_id, "object": "chat.completion.chunk", "created": created, "model": model, "choices": [{"index": 0, "delta": {"reasoning_content": reasoning_buf}}]}
+                    yield f"data: {json.dumps(buf_chunk)}\n\n"
+                if not usage_seen:
+                    completion_count = _estimate_tokens(out_chars + think_chars)
+                    usage_chunk = {"id": stream_id, "object": "chat.completion.chunk", "created": created, "model": model, "choices": [], "usage": {"prompt_tokens": prompt_count_est, "completion_tokens": completion_count, "total_tokens": prompt_count_est + completion_count}}
+                    yield f"data: {json.dumps(usage_chunk)}\n\n"
                 yield "data: [DONE]\n\n"
 
             log.info(f"[{model}] stream {elapsed:.1f}s")
@@ -673,8 +967,7 @@ async def _stream_response(
             log.error(f"[{model}] Read timeout during stream (attempt {attempt})")
             if attempt < max_attempts:
                 continue
-            yield 'data: {"error":"upstream timeout"}\n\n'
-            yield "data: [DONE]\n\n"
+            yield _stream_sse_error("upstream read timeout", error_type="server_error", code="timeout")
             return
         finally:
             await resp.aclose()
@@ -694,8 +987,7 @@ async def _non_stream_response(
 
         collected_content = ""
         collected_reasoning = ""
-        tool_calls_map: dict[int, dict] = {}
-        finish_reason = "stop"
+        choices_state: dict[int, dict] = {}
         resp_model = model
         usage = {}
 
@@ -704,7 +996,7 @@ async def _non_stream_response(
             log.error(f"[{model}] Upstream timeout (attempt {attempt})")
             if attempt < max_attempts:
                 continue
-            raise HTTPException(status_code=504, detail="Upstream timeout")
+            return _openai_error_response(504, "upstream timeout", "server_error", "timeout")
 
         try:
             if resp.status_code == 401:
@@ -712,12 +1004,14 @@ async def _non_stream_response(
                 await token_mgr.refresh()
                 if attempt < max_attempts:
                     continue
-                raise HTTPException(status_code=401, detail="Authentication failed")
+                return _openai_error_response(502, "authentication failed", "invalid_request_error", "401")
 
             if resp.status_code != 200:
                 error_body = await resp.aread()
-                raise HTTPException(status_code=resp.status_code,
-                                    detail=error_body.decode("utf-8", errors="replace"))
+                error_text = error_body.decode("utf-8", errors="replace")
+                log.error(f"[{model}] Upstream {resp.status_code}: {error_text[:200]}")
+                return _openai_error_response(
+                    502, f"upstream returned {resp.status_code}", "upstream_error", str(resp.status_code))
 
             async for line in resp.aiter_lines():
                 text = line.removeprefix("data: ").strip()
@@ -725,34 +1019,48 @@ async def _non_stream_response(
                     continue
                 try:
                     chunk = json.loads(text)
-                    choice = chunk.get("choices", [{}])[0]
-                    delta = choice.get("delta", {})
-
-                    collected_content += delta.get("content") or ""
-                    rc = delta.get("reasoning_content")
-                    if rc:
-                        collected_reasoning += _clean_reasoning(rc)
-
-                    for tc in delta.get("tool_calls") or []:
-                        idx = tc.get("index", 0)
-                        if idx not in tool_calls_map:
-                            tool_calls_map[idx] = {
-                                "id": tc.get("id", ""),
-                                "type": "function",
-                                "function": {"name": "", "arguments": ""},
+                    for choice in chunk.get("choices", []):
+                        idx = choice.get("index", 0)
+                        delta = choice.get("delta", {})
+                        if idx not in choices_state:
+                            choices_state[idx] = {
+                                "content": "",
+                                "reasoning": "",
+                                "tool_calls": {},
+                                "finish_reason": "stop",
                             }
-                        entry = tool_calls_map[idx]
-                        if tc.get("id"):
-                            entry["id"] = tc["id"]
-                        fn = tc.get("function", {})
-                        if fn.get("name"):
-                            entry["function"]["name"] += fn["name"]
-                        if fn.get("arguments"):
-                            entry["function"]["arguments"] += fn["arguments"]
+                        st = choices_state[idx]
 
-                    fr = choice.get("finish_reason")
-                    if fr:
-                        finish_reason = fr
+                        content_part = delta.get("content") or ""
+                        st["content"] += content_part
+                        collected_content += content_part
+
+                        rc = delta.get("reasoning_content")
+                        if rc:
+                            cleaned = _clean_reasoning(rc)
+                            st["reasoning"] += cleaned
+                            collected_reasoning += cleaned
+
+                        for tc in delta.get("tool_calls") or []:
+                            ti = tc.get("index", 0)
+                            if ti not in st["tool_calls"]:
+                                st["tool_calls"][ti] = {
+                                    "id": tc.get("id", ""),
+                                    "type": "function",
+                                    "function": {"name": "", "arguments": ""},
+                                }
+                            entry = st["tool_calls"][ti]
+                            if tc.get("id"):
+                                entry["id"] = tc["id"]
+                            fn = tc.get("function", {})
+                            if fn.get("name"):
+                                entry["function"]["name"] += fn["name"]
+                            if fn.get("arguments"):
+                                entry["function"]["arguments"] += fn["arguments"]
+
+                        fr = choice.get("finish_reason")
+                        if fr:
+                            st["finish_reason"] = fr
 
                     if chunk.get("usage"):
                         usage = chunk["usage"]
@@ -764,40 +1072,58 @@ async def _non_stream_response(
             log.error(f"[{model}] Read timeout during non-stream (attempt {attempt})")
             if attempt < max_attempts:
                 continue
-            raise HTTPException(status_code=504, detail="Upstream read timeout")
+            return _openai_error_response(504, "upstream read timeout", "server_error", "timeout")
         finally:
             await resp.aclose()
 
-        if not collected_content and not collected_reasoning and not tool_calls_map and attempt < max_attempts:
-            log.warning(f"[{model}] Empty response, retrying...")
-            await asyncio.sleep(1)
-            continue
+        any_tool_calls = any(st["tool_calls"] for st in choices_state.values())
+        if not collected_content and not collected_reasoning and not any_tool_calls:
+            if attempt < max_attempts:
+                log.warning(f"[{model}] Empty response, retrying...")
+                await asyncio.sleep(1)
+                continue
+            return _openai_error_response(502, "upstream returned empty response", "server_error", "empty_response")
 
         elapsed = time.monotonic() - t_start
         prompt_t = usage.get("prompt_tokens", "?")
         compl_t = usage.get("completion_tokens", "?")
         log.info(f"[{model}] non-stream {elapsed:.1f}s  prompt={prompt_t} completion={compl_t}")
 
-        message: dict = {"role": "assistant", "content": collected_content or None}
-        if collected_reasoning:
-            message["reasoning_content"] = collected_reasoning
-        if tool_calls_map:
-            message["tool_calls"] = [tool_calls_map[i] for i in sorted(tool_calls_map)]
+        if len(choices_state) <= 1 and 0 in choices_state:
+            st = choices_state[0]
+            message: dict = {"role": "assistant", "content": st["content"] or None}
+            if st["reasoning"]:
+                message["reasoning_content"] = st["reasoning"]
+            if st["tool_calls"]:
+                message["tool_calls"] = [st["tool_calls"][i] for i in sorted(st["tool_calls"])]
+            choices_array = [{
+                "index": 0,
+                "message": message,
+                "finish_reason": st["finish_reason"],
+            }]
+        else:
+            choices_array = []
+            for idx in sorted(choices_state):
+                st = choices_state[idx]
+                msg: dict = {"role": "assistant", "content": st["content"] or None}
+                if st["reasoning"]:
+                    msg["reasoning_content"] = st["reasoning"]
+                if st["tool_calls"]:
+                    msg["tool_calls"] = [st["tool_calls"][i] for i in sorted(st["tool_calls"])]
+                choices_array.append({
+                    "index": idx,
+                    "message": msg,
+                    "finish_reason": st["finish_reason"],
+                })
 
         return JSONResponse({
             "id": f"chatcmpl-{uuid.uuid4().hex[:12]}",
             "object": "chat.completion",
             "created": int(time.time()),
             "model": resp_model,
-            "choices": [{
-                "index": 0,
-                "message": message,
-                "finish_reason": finish_reason,
-            }],
+            "choices": choices_array,
             "usage": usage,
         })
-
-    raise HTTPException(status_code=502, detail="Upstream returned empty response")
 
 
 @app.get("/health")

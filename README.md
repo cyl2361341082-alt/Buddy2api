@@ -461,6 +461,28 @@ claude
 }
 ```
 
+OpenCode / AI SDK 可能会发送 `developer` role 和 `content: [{"type":"text","text":"..."}]` 这类 multipart 文本。Proxy 默认会把这类纯文本消息归一化为 WorkBuddy 更容易识别的普通字符串，避免出现“接入成功但模型看不到项目上下文”的情况。
+
+如果需要排查上下文是否真的发到 proxy，可临时在 `.env` 开启：
+
+```bash
+WB_DEBUG_REQUESTS=1
+```
+
+日志只会显示 `messages` 数量、roles、总字符数和 tools 数量，不会打印上下文正文。若你要转发视觉模型的多模态 `image_url` 请求，可设置 `WB_NORMALIZE_MESSAGES=0` 关闭归一化。
+
+OpenCode 长会话可能一次发送上百条消息和十几万字符，WorkBuddy 上游可能直接返回 400。Proxy 默认会在转发前做上下文预算裁剪：保留 system 上下文和最近对话，丢弃中间较旧轮次，必要时截断超长单条消息。
+
+```bash
+# 默认值；可按模型承受能力调整
+WB_MAX_PROMPT_CHARS=90000
+WB_MAX_MESSAGES=80
+WB_MAX_SINGLE_MESSAGE_CHARS=30000
+WB_KEEP_SYSTEM_CHARS=30000
+```
+
+如果日志出现 `Trimmed upstream messages`，说明已自动裁剪。需要更保守就把 `WB_MAX_PROMPT_CHARS` 调到 `60000`；确认模型能吃更长上下文再调大。
+
 ### Cherry Studio / ChatGPT-Next-Web
 
 在客户端设置中添加 OpenAI 兼容 provider：

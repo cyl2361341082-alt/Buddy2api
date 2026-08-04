@@ -12,10 +12,25 @@ try:
 except ImportError:
     sys.modules['jwt'] = types.ModuleType('jwt')
 
-from server import _normalize_messages
+from server import _default_tool_choice, _normalize_messages
 
 
 class OpenCodeMessageNormalizationTests(unittest.TestCase):
+    def test_tools_default_to_auto_choice(self):
+        body = {"tools": [{"type": "function"}]}
+
+        _default_tool_choice(body)
+
+        self.assertEqual(body["tool_choice"], "auto")
+
+    def test_explicit_tool_choice_is_preserved(self):
+        body = {"tools": [{"type": "function"}], "tool_choice": "none"}
+
+        _default_tool_choice(body)
+
+        self.assertEqual(body["tool_choice"], "none")
+
+
     def test_empty_assistant_tool_calls_are_omitted(self):
         messages = [
             {

@@ -463,6 +463,8 @@ claude
 
 OpenCode / AI SDK 可能会发送 `developer` role 和 `content: [{"type":"text","text":"..."}]` 这类 multipart 文本。Proxy 默认会把这类纯文本消息归一化为 WorkBuddy 更容易识别的普通字符串，避免出现“接入成功但模型看不到项目上下文”的情况。
 
+WorkBuddy 的流式响应可能以空 `finish_reason` 直接结束，AI SDK 会把它记为 `unknown`。Proxy 会补全标准结束原因；如果启用了 tools，而模型只输出“Let me check / 让我看看”这类明确承诺立即执行的短旁白却没有真正调用工具，Proxy 会把该轮标记为继续，让 OpenCode 再发起一轮并完成工具调用。该兼容修复默认开启，可用 `WB_REPAIR_ACTION_NARRATION=0` 关闭。
+
 如果需要排查上下文是否真的发到 proxy，可临时在 `.env` 开启：
 
 ```bash
@@ -515,6 +517,7 @@ sudo journalctl -u workbuddy-proxy --since today  # 今日日志
 | `WB_VERSION` | 自动检测 | 否 | WorkBuddy 版本号（User-Agent 用） |
 | `WB_TIMEOUT` | `120` | 否 | 普通模型超时（秒） |
 | `WB_REASONING_TIMEOUT` | `300` | 否 | 推理模型超时（秒） |
+| `WB_REPAIR_ACTION_NARRATION` | `1` | 否 | 修复 OpenCode 在“让我检查/Let me check”旁白后提前结束的问题；设为 `0` 关闭 |
 | `WB_TOKEN` | （从 token.json 读） | 否 | 手动指定 access token |
 | `WB_REFRESH_TOKEN` | （从 token.json 读） | 否 | 手动指定 refresh token |
 | `CDP_URL` | `http://127.0.0.1:9222` | 否 | WorkBuddy 调试端口（CDP 提取用） |

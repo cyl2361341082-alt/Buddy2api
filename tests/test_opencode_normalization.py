@@ -16,7 +16,7 @@ from server import _normalize_messages
 
 
 class OpenCodeMessageNormalizationTests(unittest.TestCase):
-    def test_assistant_tool_calls_become_plain_text_history(self):
+    def test_empty_assistant_tool_calls_are_omitted(self):
         messages = [
             {
                 "role": "assistant",
@@ -36,13 +36,29 @@ class OpenCodeMessageNormalizationTests(unittest.TestCase):
 
         normalized = _normalize_messages(messages)
 
-        self.assertEqual(normalized[0]["role"], "assistant")
-        self.assertNotIn("tool_calls", normalized[0])
-        self.assertNotIn("function_call", normalized[0])
-        self.assertEqual(
-            normalized[0]["content"],
-            'Previous assistant tool call(s): read({"filePath":"README.md"})',
-        )
+        self.assertEqual(normalized, [])
+
+    def test_tool_result_remains_after_empty_assistant_tool_call_is_omitted(self):
+        messages = [
+            {
+                "role": "assistant",
+                "content": None,
+                "tool_calls": [
+                    {
+                        "id": "call_task_1",
+                        "type": "function",
+                        "function": {"name": "task", "arguments": "{}"},
+                    }
+                ],
+            },
+            {"role": "tool", "tool_call_id": "call_task_1", "content": "exploration result"},
+        ]
+
+        normalized = _normalize_messages(messages)
+
+        self.assertEqual(len(normalized), 1)
+        self.assertEqual(normalized[0]["role"], "user")
+        self.assertEqual(normalized[0]["content"], "Tool result (call_task_1):\nexploration result")
 
     def test_legacy_function_call_and_tool_result_are_normalized(self):
         messages = [
@@ -58,7 +74,7 @@ class OpenCodeMessageNormalizationTests(unittest.TestCase):
 
         self.assertNotIn("function_call", normalized[0])
         self.assertIn("I will inspect the file.", normalized[0]["content"])
-        self.assertIn("Previous assistant tool call(s): read", normalized[0]["content"])
+        self.assertEqual(normalized[0]["content"], "I will inspect the file.")
         self.assertEqual(normalized[1]["role"], "user")
         self.assertNotIn("tool_call_id", normalized[1])
         self.assertEqual(normalized[1]["content"], "Tool result (call_1):\n# README")

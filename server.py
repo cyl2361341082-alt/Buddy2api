@@ -59,6 +59,7 @@ PROXY_API_KEY = os.getenv("PROXY_API_KEY", "").strip()
 WB_API_BASE = os.getenv("WB_API_BASE", "https://copilot.tencent.com")
 CDP_URL = os.getenv("CDP_URL", "http://127.0.0.1:9222")
 WB_NORMALIZE_MESSAGES = os.getenv("WB_NORMALIZE_MESSAGES", "1").strip().lower() not in {"0", "false", "no", "off"}
+WB_REPAIR_ACTION_NARRATION = os.getenv("WB_REPAIR_ACTION_NARRATION", "1").strip().lower() not in {"0", "false", "no", "off"}
 WB_DEBUG_REQUESTS = os.getenv("WB_DEBUG_REQUESTS", "").strip().lower() in {"1", "true", "yes", "on"}
 WB_MAX_PROMPT_CHARS = int(os.getenv("WB_MAX_PROMPT_CHARS", "90000"))
 WB_MAX_MESSAGES = int(os.getenv("WB_MAX_MESSAGES", "80"))
@@ -111,6 +112,24 @@ DEFAULT_TIMEOUT = int(os.getenv("WB_TIMEOUT", "120"))
 # WorkBuddy prepends "Thought: Xms\n" to each reasoning chunk — strip it
 _THOUGHT_RE = re.compile(r"^Thought:\s*\d+ms\s*\n", re.MULTILINE)
 
+_PENDING_ACTION_EN_RE = re.compile(
+    r"\b(?:now\s+)?(?:let\s+me(?!\s+know\b)|i(?:'ll|\s+will|'m\s+going\s+to|\s+am\s+going\s+to))"
+    r"\s+(?:now\s+|also\s+|first\s+|next\s+)*"
+    r"(?:check|inspect|read|look|verify|test|run|install|create|fix|edit|update|search|fetch|open|start|"
+    r"build|review|explore|examine|find|list|continue|proceed|rewrite)\b",
+    re.IGNORECASE,
+)
+_PENDING_ACTION_ZH_RE = re.compile(
+    r"(?:让我|我来|我先|我再|接下来(?:我)?|现在(?:我)?)"
+    r"(?:先|再|也|同时|继续|马上|立即)?"
+    r"(?:查看|看看|检查|读取|读|运行|执行|安装|创建|修复|编辑|更新|搜索|获取|打开|启动|构建|"
+    r"验证|测试|确认|处理|继续)"
+)
+_CONDITIONAL_ACTION_RE = re.compile(
+    r"\b(?:if|when)\s+you\s+(?:want|would\s+like|approve|confirm)\b",
+    re.IGNORECASE,
+)
+
 
 def _clean_reasoning(text: str) -> str:
     return _THOUGHT_RE.sub("", text)
@@ -160,6 +179,72 @@ def _default_tool_choice(body: object) -> None:
         return
     if body.get("tools") and "tool_choice" not in body:
         body["tool_choice"] = "auto"
+
+
+def _looks_like_pending_action(text: str) -> bool:
+    """Detect a short final paragraph that promises an immediate tool action.
+
+    Some OpenAI-compatible coding models occasionally narrate the next action
+    ("Let me check ..." / "让我看看 ...") without emitting a tool call. OpenCode
+    treats that text-only step as a final answer and exits its agent loop.
+    Keep the detector deliberately narrow so ordinary final reports and optional
+    follow-up offers are not converted into continuation steps.
+    """
+    if not isinstance(text, str) or not text.strip():
+        return False
+
+    paragraph = re.split(r"\n\s*\n", text.strip())[-1].strip()
+    if not paragraph or len(paragraph) > 800:
+        return False
+
+    tail = paragraph[-500:]
+    if re.search(r"\blet\s+me\s+know\b", tail, re.IGNORECASE):
+        return False
+    if _CONDITIONAL_ACTION_RE.search(tail):
+        return False
+    return bool(_PENDING_ACTION_EN_RE.search(tail) or _PENDING_ACTION_ZH_RE.search(tail))
+
+
+def _synthetic_finish_reason(
+    body: dict,
+    content: str,
+    *,
+    saw_tool_calls: bool,
+    upstream_finish_reason: str | None,
+) -> str | None:
+    """Return a standards-compatible terminal reason when upstream omitted it.
+
+    WorkBuddy currently streams an empty ``finish_reason`` and then ``[DONE]``.
+    AI SDK maps that to ``unknown``. Real tool calls should end as ``tool_calls``;
+    normal prose should end as ``stop``. A narrowly detected pending-action
+    narration is marked ``tool_calls`` to make OpenCode request the promised next
+    step, even though this particular step did not contain a structured call.
+    """
+    if upstream_finish_reason == "tool_calls":
+        return None
+    if upstream_finish_reason and upstream_finish_reason not in {"stop", "unknown"}:
+        return None
+    if saw_tool_calls:
+        return "tool_calls"
+
+    tools_enabled = bool(body.get("tools")) and body.get("tool_choice") != "none"
+    if WB_REPAIR_ACTION_NARRATION and tools_enabled and _looks_like_pending_action(content):
+        return "tool_calls"
+    if upstream_finish_reason:
+        return None
+    return "stop"
+
+
+def _stream_finish_chunk(stream_id: str, created: int, model: str, reason: str) -> str:
+    chunk = {
+        "id": stream_id,
+        "object": "chat.completion.chunk",
+        "created": created,
+        "model": model,
+        "choices": [{"index": 0, "delta": {}, "finish_reason": reason}],
+    }
+    return f"data: {json.dumps(chunk)}\n\n"
+
 
 def _normalize_messages(messages: object) -> object:
     if not isinstance(messages, list):
@@ -875,6 +960,9 @@ async def _stream_response(
         usage_seen = False
         out_chars = 0
         think_chars = 0
+        content_tail = ""
+        saw_tool_calls = False
+        upstream_finish_reason = None
 
         resp = await _upstream_stream(url, headers, body, timeout)
         if resp is None:
@@ -914,6 +1002,16 @@ async def _stream_response(
                         think_chars += len(reasoning_buf)
                         buf_chunk = {"id": stream_id, "object": "chat.completion.chunk", "created": created, "model": model, "choices": [{"index": 0, "delta": {"reasoning_content": reasoning_buf}}]}
                         yield f"data: {json.dumps(buf_chunk)}\n\n"
+                    finish_reason = _synthetic_finish_reason(
+                        body,
+                        content_tail,
+                        saw_tool_calls=saw_tool_calls,
+                        upstream_finish_reason=upstream_finish_reason,
+                    )
+                    if finish_reason:
+                        if finish_reason == "tool_calls" and not saw_tool_calls:
+                            log.info(f"[{model}] Repaired pending-action narration for agent continuation")
+                        yield _stream_finish_chunk(stream_id, created, model, finish_reason)
                     if not usage_seen:
                         completion_count = _estimate_tokens(out_chars + think_chars)
                         usage_chunk = {"id": stream_id, "object": "chat.completion.chunk", "created": created, "model": model, "choices": [], "usage": {"prompt_tokens": prompt_count_est, "completion_tokens": completion_count, "total_tokens": prompt_count_est + completion_count}}
@@ -938,8 +1036,25 @@ async def _stream_response(
                     delta = choice.get("delta", {})
                     content_piece = delta.get("content") or ""
                     out_chars += len(content_piece)
+                    content_tail = (content_tail + content_piece)[-4096:]
+                    if delta.get("tool_calls"):
+                        saw_tool_calls = True
+                    raw_finish_reason = choice.get("finish_reason")
+                    if raw_finish_reason:
+                        corrected_finish_reason = _synthetic_finish_reason(
+                            body,
+                            content_tail,
+                            saw_tool_calls=saw_tool_calls,
+                            upstream_finish_reason=raw_finish_reason,
+                        )
+                        if corrected_finish_reason:
+                            if corrected_finish_reason == "tool_calls" and not saw_tool_calls:
+                                log.info(f"[{model}] Repaired pending-action narration for agent continuation")
+                            choice["finish_reason"] = corrected_finish_reason
+                        upstream_finish_reason = choice["finish_reason"]
                     rc = delta.get("reasoning_content")
                     has_content_field = bool(content_piece or delta.get("tool_calls"))
+                    has_terminal_metadata = bool(choice.get("finish_reason") or chunk.get("usage"))
 
                     if rc is not None:
                         cleaned = _clean_reasoning(rc)
@@ -949,7 +1064,7 @@ async def _stream_response(
                             yield f"data: {json.dumps(buf_chunk)}\n\n"
                             reasoning_buf = ""
                         reasoning_buf += cleaned
-                        if not has_content_field:
+                        if not has_content_field and not has_terminal_metadata:
                             continue
                         delta.pop("reasoning_content", None)
 
@@ -975,6 +1090,16 @@ async def _stream_response(
                     think_chars += len(reasoning_buf)
                     buf_chunk = {"id": stream_id, "object": "chat.completion.chunk", "created": created, "model": model, "choices": [{"index": 0, "delta": {"reasoning_content": reasoning_buf}}]}
                     yield f"data: {json.dumps(buf_chunk)}\n\n"
+                finish_reason = _synthetic_finish_reason(
+                    body,
+                    content_tail,
+                    saw_tool_calls=saw_tool_calls,
+                    upstream_finish_reason=upstream_finish_reason,
+                )
+                if finish_reason:
+                    if finish_reason == "tool_calls" and not saw_tool_calls:
+                        log.info(f"[{model}] Repaired pending-action narration for agent continuation")
+                    yield _stream_finish_chunk(stream_id, created, model, finish_reason)
                 if not usage_seen:
                     completion_count = _estimate_tokens(out_chars + think_chars)
                     usage_chunk = {"id": stream_id, "object": "chat.completion.chunk", "created": created, "model": model, "choices": [], "usage": {"prompt_tokens": prompt_count_est, "completion_tokens": completion_count, "total_tokens": prompt_count_est + completion_count}}

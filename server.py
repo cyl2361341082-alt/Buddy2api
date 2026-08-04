@@ -154,6 +154,13 @@ def _normalize_content(content: object) -> object:
     return content
 
 
+def _default_tool_choice(body: object) -> None:
+    """Enable OpenAI-compatible automatic tool selection when tools are supplied."""
+    if not isinstance(body, dict):
+        return
+    if body.get("tools") and "tool_choice" not in body:
+        body["tool_choice"] = "auto"
+
 def _normalize_messages(messages: object) -> object:
     if not isinstance(messages, list):
         return messages
@@ -820,6 +827,7 @@ async def chat_completions(request: Request):
         log.info(f"[Model] Mapped: {raw_model} → {model}")
 
     wb_body = {k: v for k, v in body.items() if k != "stream"}
+    _default_tool_choice(wb_body)
     if WB_NORMALIZE_MESSAGES and "messages" in wb_body:
         wb_body["messages"] = _normalize_messages(wb_body["messages"])
     if "messages" in wb_body:

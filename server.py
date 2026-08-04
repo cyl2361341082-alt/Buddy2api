@@ -154,41 +154,6 @@ def _normalize_content(content: object) -> object:
     return content
 
 
-def _tool_call_context(tool_calls: object, function_call: object) -> str:
-    """Render prior OpenAI tool calls as text for the WorkBuddy conversation.
-
-    WorkBuddy accepts tool definitions for the current turn, but rejects OpenAI
-    assistant history containing ``tool_calls`` / ``function_call``. OpenCode
-    sends those fields after it has used a tool, so retain a compact textual
-    record of the action while removing the incompatible protocol fields.
-    """
-    calls = []
-    if isinstance(tool_calls, list):
-        calls.extend(tool_calls)
-    elif isinstance(tool_calls, dict):
-        calls.append(tool_calls)
-    if isinstance(function_call, dict):
-        calls.append(function_call)
-
-    summaries = []
-    for call in calls:
-        if not isinstance(call, dict):
-            continue
-        function = call.get("function")
-        if not isinstance(function, dict):
-            function = call
-        name = function.get("name") or call.get("name") or "tool"
-        arguments = function.get("arguments", call.get("arguments", ""))
-        if not isinstance(arguments, str):
-            arguments = json.dumps(arguments, ensure_ascii=False, separators=(",", ":"))
-        arguments = arguments[:2000]
-        summaries.append(f"{name}({arguments})" if arguments else str(name))
-
-    if not summaries:
-        return ""
-    return "Previous assistant tool call(s): " + "; ".join(summaries)
-
-
 def _normalize_messages(messages: object) -> object:
     if not isinstance(messages, list):
         return messages
@@ -202,7 +167,7 @@ def _normalize_messages(messages: object) -> object:
 
         new_msg = dict(msg)
         role = new_msg.get("role")
-        assistant_tool_context = ""
+        drop_empty_assistant_tool_history = False
         if role == "developer":
             new_msg["role"] = "system"
             changed = True
@@ -216,7 +181,10 @@ def _normalize_messages(messages: object) -> object:
             tool_calls = new_msg.pop("tool_calls", None)
             function_call = new_msg.pop("function_call", None)
             if tool_calls is not None or function_call is not None:
-                assistant_tool_context = _tool_call_context(tool_calls, function_call)
+                # WorkBuddy rejects historical OpenAI tool-call protocol fields.
+                # Empty assistant tool messages add no useful prose, so omit them;
+                # the following normalized tool result remains available as context.
+                drop_empty_assistant_tool_history = True
                 changed = True
 
         if "content" in new_msg:
@@ -226,13 +194,8 @@ def _normalize_messages(messages: object) -> object:
                 changed = True
             new_msg["content"] = new_content
 
-        if assistant_tool_context:
-            content = new_msg.get("content", "")
-            if content is None:
-                content = ""
-            elif not isinstance(content, str):
-                content = _part_to_text(content)
-            new_msg["content"] = f"{content}\n\n{assistant_tool_context}".strip()
+        if drop_empty_assistant_tool_history and new_msg.get("content") in (None, ""):
+            continue
 
         normalized.append(new_msg)
 

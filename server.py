@@ -125,6 +125,80 @@ _PENDING_ACTION_ZH_RE = re.compile(
     r"(?:查看|看看|检查|读取|读|运行|执行|安装|创建|修复|编辑|更新|搜索|获取|打开|启动|构建|"
     r"验证|测试|确认|处理|继续)"
 )
+# Immediate-action narration without the explicit "let me" formula, e.g.
+# "前端没跑，我启动前端 dev server。" (bare subject + verb) or a colon
+# terminated statement such as "用后台方式启动：". Scoped to the final
+# sentence(s) by _looks_like_pending_action, never matched mid-report.
+_ZH_ACTION_VERBS = (
+    r"查看|看看|检查|读取|读|运行|执行|安装|创建|修复|编辑|更新|搜索|获取|"
+    r"打开|启动|构建|验证|测试|确认|处理|继续|编译|部署|重启|停止|删除|移动|"
+    r"复制|配置|设置|初始化|登录|注册|发送|请求|拉取|推送|提交|合并|回滚|备份|恢复|重试"
+)
+# Immediate/future markers that still announce a pending action after the bare
+# subject, including combinations like "我现在准备" or "我马上要".
+_ZH_IMMEDIATE_MARKERS = (
+    r"现在|马上|立即|这就|先|再|也|同时|继续|"
+    r"会|将|要|准备|打算|计划|决定"
+)
+_PENDING_ACTION_ZH_BARE_RE = re.compile(
+    r"(?:我|我们)"
+    r"(?:" + _ZH_IMMEDIATE_MARKERS + r"){0,2}?"
+    r"(?:去)?"
+    r"(?:查看|看看|检查|读取|读|运行|执行|安装|创建|修复|编辑|更新|搜索|获取|"
+    r"打开|启动|构建|验证|测试|确认|处理|继续|编译|部署|重启|停止|删除|移动|"
+    r"复制|配置|设置|初始化|登录|注册|发送|请求|拉取|推送|提交|合并|回滚|备份|恢复|重试)"
+)
+# Completion markers detected *locally* (within the final sentence/clause).
+# A bare 了 is NOT a global completion signal: "依赖安装失败了。我重试安装。" keeps
+# its final pending action. Completion is only implied when the final clause has a
+# completion prefix (已/已经) or an action verb immediately followed by a
+# completion suffix (了/完成/成功/好了/完毕).
+_ZH_COMPLETION_PREFIX_RE = re.compile(
+    r"(?:已经|已)(?:经)?"
+    r"(?:查看|看看|检查|读取|读|运行|执行|安装|创建|修复|编辑|更新|搜索|获取|"
+    r"打开|启动|构建|验证|测试|确认|处理|继续|编译|部署|重启|停止|删除|移动|"
+    r"复制|配置|设置|初始化|登录|注册|发送|请求|拉取|推送|提交|合并|回滚|备份|恢复|重试)"
+)
+_ZH_ACTION_VERB_WITH_SUFFIX_RE = re.compile(
+    r"(?:查看|看看|检查|读取|读|运行|执行|安装|创建|修复|编辑|更新|搜索|获取|"
+    r"打开|启动|构建|验证|测试|确认|处理|继续|编译|部署|重启|停止|删除|移动|"
+    r"复制|配置|设置|初始化|登录|注册|发送|请求|拉取|推送|提交|合并|回滚|备份|恢复|重试)"
+    r"(?:[\w\u4e00-\u9fff]{0,6})?"
+    r"(?:了|完成|成功|好了|完毕)"
+)
+# Past/completion adverbs that anchor the final clause to a completed (not
+# pending) event. Only the final sentence is checked, so a 已/已经 in an earlier
+# sentence never blocks a later pending action.
+_ZH_PAST_TIME_RE = re.compile(r"(?:昨天|今早|刚才|刚刚|之前|先前|已经|已)")
+_QUESTION_OR_OFFER_RE = re.compile(
+    r"(?:[?？]|吗\b|呢\b|需要我|要我|要不要|是否要|可以帮)",
+    re.IGNORECASE,
+)
+# A colon-terminated statement announces the following content (a heading like
+# "启动失败：" or a list) unless it is an immediate action phrase such as
+# "用后台方式启动：". Colon matching requires an action verb as the last verb
+# before the colon, with no failure/heading verb already anchored at the end.
+_ZH_COLON_HEADING_RE = re.compile(
+    r"(?:失败|出错|错误|原因|如下|结果|状态|情况|说明|详情|简介|总结)"
+    r"\s*[：:]\s*$"
+)
+_PENDING_ACTION_ZH_COLON_RE = re.compile(
+    r"(?:"
+    + _ZH_ACTION_VERBS
+    + r")(?:(?:dev\s+server)|[\w\u4e00-\u9fff]{0,24})?\s*[：:]\s*$"
+)
+# Implied-action narration that begins with an action lead-in ("改用后台方式启动。",
+# "使用 start 命令启动 dev server。", "尝试重新启动服务。") and contains an action
+# verb followed by at most 24 trailing characters. Bounded to a single final
+# sentence: openers must be at the start, and trailing non-punctuation text is
+# capped so full multi-clause reports do not match.
+_PENDING_ACTION_ZH_IMPLIED_RE = re.compile(
+    r"^(?:改用|使用|用|通过|尝试|开始|先|再|继续)"
+    r"[^\n。！？.!?]{0,48}"
+    r"(?:"
+    + _ZH_ACTION_VERBS
+    + r")[^\n。！？.!?]{0,24}[。！？.!?]?$"
+)
 _CONDITIONAL_ACTION_RE = re.compile(
     r"\b(?:if|when)\s+you\s+(?:want|would\s+like|approve|confirm)\b",
     re.IGNORECASE,
@@ -181,14 +255,30 @@ def _default_tool_choice(body: object) -> None:
         body["tool_choice"] = "auto"
 
 
+def _final_sentences(text: str, max_sentences: int = 2) -> list:
+    """Split text into sentences/clauses and return the final ``max_sentences``.
+
+    Chinese sentence punctuation (。！？) ends a clause even with no following
+    whitespace, but ASCII ``.!?`` only ends a sentence when followed by
+    whitespace so tokens like ``package.json`` stay intact.
+    """
+    parts = re.split(r"(?<=[。！？])\s*|(?<=[.!?])\s+|\n+", text.strip())
+    sentences = [part.strip() for part in parts if part.strip()]
+    return sentences[-max_sentences:]
+
+
 def _looks_like_pending_action(text: str) -> bool:
-    """Detect a short final paragraph that promises an immediate tool action.
+    """Detect a short final segment that promises an immediate tool action.
 
     Some OpenAI-compatible coding models occasionally narrate the next action
     ("Let me check ..." / "让我看看 ...") without emitting a tool call. OpenCode
     treats that text-only step as a final answer and exits its agent loop.
-    Keep the detector deliberately narrow so ordinary final reports and optional
-    follow-up offers are not converted into continuation steps.
+
+    Only the final sentence is analysed: earlier failure narration ("启动失败了。")
+    never blocks a genuine pending action in the last clause ("我修复配置。"), and
+    a prior question followed by "Let me check ..." still continues. Question /
+    offer / let-me-know / conditional markers are rejected before the explicit
+    formulas, so "让我检查了吗？" stops instead of continuing.
     """
     if not isinstance(text, str) or not text.strip():
         return False
@@ -198,11 +288,38 @@ def _looks_like_pending_action(text: str) -> bool:
         return False
 
     tail = paragraph[-500:]
-    if re.search(r"\blet\s+me\s+know\b", tail, re.IGNORECASE):
+    last_sentences = _final_sentences(tail, 1)
+    if not last_sentences:
         return False
-    if _CONDITIONAL_ACTION_RE.search(tail):
+    last_sentence = last_sentences[-1]
+    if len(last_sentence) > 400:
         return False
-    return bool(_PENDING_ACTION_EN_RE.search(tail) or _PENDING_ACTION_ZH_RE.search(tail))
+
+    if re.search(r"\blet\s+me\s+know\b", last_sentence, re.IGNORECASE):
+        return False
+    if _CONDITIONAL_ACTION_RE.search(last_sentence):
+        return False
+    if _QUESTION_OR_OFFER_RE.search(last_sentence):
+        return False
+
+    if _PENDING_ACTION_EN_RE.search(last_sentence) or _PENDING_ACTION_ZH_RE.search(
+        last_sentence
+    ):
+        return True
+
+    if _ZH_PAST_TIME_RE.search(last_sentence):
+        return False
+    if _ZH_COMPLETION_PREFIX_RE.search(last_sentence):
+        return False
+    if _ZH_ACTION_VERB_WITH_SUFFIX_RE.search(last_sentence):
+        return False
+    if _ZH_COLON_HEADING_RE.search(last_sentence):
+        return False
+    return bool(
+        _PENDING_ACTION_ZH_BARE_RE.search(last_sentence)
+        or _PENDING_ACTION_ZH_COLON_RE.search(last_sentence)
+        or _PENDING_ACTION_ZH_IMPLIED_RE.search(last_sentence)
+    )
 
 
 def _synthetic_finish_reason(

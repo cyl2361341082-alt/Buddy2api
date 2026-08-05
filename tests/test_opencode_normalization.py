@@ -83,12 +83,101 @@ class OpenCodeMessageNormalizationTests(unittest.TestCase):
             with self.subTest(sample=sample):
                 self.assertTrue(_looks_like_pending_action(sample))
 
+    def test_detects_bare_subject_and_colon_pending_action(self):
+        samples = [
+            "后端在运行。前端没跑，我启动前端 dev server。",
+            "npm 和 node 正常。之前是前台阻塞超时被杀。用后台方式启动：",
+        ]
+
+        for sample in samples:
+            with self.subTest(sample=sample):
+                self.assertTrue(_looks_like_pending_action(sample))
+
     def test_does_not_detect_final_or_optional_follow_up_text(self):
         samples = [
             "All checks passed. The project is ready.",
             "Let me know if you want me to run the full suite.",
             "I can install the optional dependency if you want.",
             "When you approve, I will update the production service.",
+        ]
+
+        for sample in samples:
+            with self.subTest(sample=sample):
+                self.assertFalse(_looks_like_pending_action(sample))
+
+    def test_does_not_detect_completed_or_offered_actions(self):
+        samples = [
+            "前端已经启动成功，后端也正常。",
+            "我已经启动了前端 dev server。",
+            "需要我帮你启动服务吗？",
+            "要我继续吗？",
+            "Service started successfully. All tests pass.",
+        ]
+
+        for sample in samples:
+            with self.subTest(sample=sample):
+                self.assertFalse(_looks_like_pending_action(sample))
+
+    def test_probe_failure_then_pending_action_is_detected(self):
+        samples = [
+            "启动失败了。我修复配置。",
+            "依赖安装失败了。我重试安装。",
+        ]
+
+        for sample in samples:
+            with self.subTest(sample=sample):
+                self.assertTrue(_looks_like_pending_action(sample))
+
+    def test_probe_question_past_and_colon_heading_are_not_pending(self):
+        samples = [
+            "让我检查了吗？",
+            "昨天我启动前端 dev server。",
+            "我启动了前端 dev server。",
+            "启动失败：",
+        ]
+
+        for sample in samples:
+            with self.subTest(sample=sample):
+                self.assertFalse(_looks_like_pending_action(sample))
+
+    def test_detects_bare_pending_with_future_and_immediate_markers(self):
+        samples = [
+            "我会启动前端 dev server。",
+            "我将运行完整测试。",
+            "我准备检查日志。",
+            "我决定重试安装。",
+            "我现在准备启动 dev server。",
+        ]
+
+        for sample in samples:
+            with self.subTest(sample=sample):
+                self.assertTrue(_looks_like_pending_action(sample))
+
+    def test_detects_implied_action_from_opener_phrase(self):
+        samples = [
+            "改用后台方式启动。",
+            "使用 start 命令启动 dev server。",
+            "尝试重新启动服务。",
+            "检查失败。用后台方式启动。",
+            "继续检查依赖安装。",
+            "先安装依赖再启动。",
+        ]
+
+        for sample in samples:
+            with self.subTest(sample=sample):
+                self.assertTrue(_looks_like_pending_action(sample))
+
+    def test_does_not_detect_completed_or_asked_pending_cases(self):
+        samples = [
+            "我已经启动了前端 dev server。",
+            "我修复了配置。",
+            "刚才我重启了服务。",
+            "已使用后台方式启动服务。",
+            "启动失败：",
+            "检查结果：",
+            "让我检查一下吗？",
+            "需要我运行测试吗？",
+            "All changes are complete.",
         ]
 
         for sample in samples:
@@ -147,15 +236,11 @@ class OpenCodeMessageNormalizationTests(unittest.TestCase):
 
 
     def test_stream_repairs_pending_action_before_done(self):
-        upstream_chunk = {
-            "choices": [
-                {
-                    "index": 0,
-                    "delta": {"content": "Let me check the source directory now."},
-                    "finish_reason": "",
-                }
-            ]
-        }
+        contents = [
+            "Let me check the source directory now.",
+            "后端在运行。前端没跑，我启动前端 dev server。",
+            "npm 和 node 正常。之前是前台阻塞超时被杀。用后台方式启动：",
+        ]
         terminal_chunk = {
             "choices": [
                 {
@@ -168,17 +253,29 @@ class OpenCodeMessageNormalizationTests(unittest.TestCase):
         }
         body = {"messages": [{"role": "user", "content": "Inspect it"}], "tools": [{"type": "function"}]}
 
-        output = _collect_stream(
-            [
-                f"data: {json.dumps(upstream_chunk)}",
-                f"data: {json.dumps(terminal_chunk)}",
-                "data: [DONE]",
-            ],
-            body,
-        )
+        for content in contents:
+            with self.subTest(content=content):
+                upstream_chunk = {
+                    "choices": [
+                        {
+                            "index": 0,
+                            "delta": {"content": content},
+                            "finish_reason": "",
+                        }
+                    ]
+                }
 
-        self.assertEqual(_finish_reasons(output), ["tool_calls"])
-        self.assertEqual(output[-1], "data: [DONE]\n\n")
+                output = _collect_stream(
+                    [
+                        f"data: {json.dumps(upstream_chunk)}",
+                        f"data: {json.dumps(terminal_chunk)}",
+                        "data: [DONE]",
+                    ],
+                    body,
+                )
+
+                self.assertEqual(_finish_reasons(output), ["tool_calls"])
+                self.assertEqual(output[-1], "data: [DONE]\n\n")
 
     def test_stream_normalizes_regular_text_finish_to_stop(self):
         upstream_chunk = {

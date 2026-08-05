@@ -115,14 +115,14 @@ _THOUGHT_RE = re.compile(r"^Thought:\s*\d+ms\s*\n", re.MULTILINE)
 _PENDING_ACTION_EN_RE = re.compile(
     r"\b(?:now\s+)?(?:let\s+me(?!\s+know\b)|i(?:'ll|\s+will|'m\s+going\s+to|\s+am\s+going\s+to))"
     r"\s+(?:now\s+|also\s+|first\s+|next\s+)*"
-    r"(?:check|inspect|read|look|verify|test|run|install|create|fix|edit|update|search|fetch|open|start|"
-    r"build|review|explore|examine|find|list|continue|proceed|rewrite)\b",
+    r"(?:check|inspect|read|re-?read|look|verify|test|run|install|create|fix|edit|update|search|fetch|open|start|"
+    r"build|review|explore|examine|find|list|continue|proceed|rewrite|try|attempt)\b",
     re.IGNORECASE,
 )
 _PENDING_ACTION_ZH_RE = re.compile(
     r"(?:让我|我来|我先|我再|接下来(?:我)?|现在(?:我)?)"
     r"(?:先|再|也|同时|继续|马上|立即)?"
-    r"(?:查看|看看|检查|读取|读|运行|执行|安装|创建|修复|编辑|更新|搜索|获取|打开|启动|构建|"
+    r"(?:查看|看看|检查|读取|读|运行|执行|安装|创建|修复|修改|编辑|更新|搜索|获取|打开|启动|构建|"
     r"验证|测试|确认|处理|继续)"
 )
 # Immediate-action narration without the explicit "let me" formula, e.g.
@@ -130,7 +130,7 @@ _PENDING_ACTION_ZH_RE = re.compile(
 # terminated statement such as "用后台方式启动：". Scoped to the final
 # sentence(s) by _looks_like_pending_action, never matched mid-report.
 _ZH_ACTION_VERBS = (
-    r"查看|看看|检查|读取|读|运行|执行|安装|创建|修复|编辑|更新|搜索|获取|"
+    r"查看|看看|检查|读取|读|运行|执行|安装|创建|修复|修改|编辑|更新|搜索|获取|"
     r"打开|启动|构建|验证|测试|确认|处理|继续|编译|部署|重启|停止|删除|移动|"
     r"复制|配置|设置|初始化|登录|注册|发送|请求|拉取|推送|提交|合并|回滚|备份|恢复|重试"
 )
@@ -144,7 +144,7 @@ _PENDING_ACTION_ZH_BARE_RE = re.compile(
     r"(?:我|我们)"
     r"(?:" + _ZH_IMMEDIATE_MARKERS + r"){0,2}?"
     r"(?:去)?"
-    r"(?:查看|看看|检查|读取|读|运行|执行|安装|创建|修复|编辑|更新|搜索|获取|"
+    r"(?:查看|看看|检查|读取|读|运行|执行|安装|创建|修复|修改|编辑|更新|搜索|获取|"
     r"打开|启动|构建|验证|测试|确认|处理|继续|编译|部署|重启|停止|删除|移动|"
     r"复制|配置|设置|初始化|登录|注册|发送|请求|拉取|推送|提交|合并|回滚|备份|恢复|重试)"
 )
@@ -155,12 +155,12 @@ _PENDING_ACTION_ZH_BARE_RE = re.compile(
 # completion suffix (了/完成/成功/好了/完毕).
 _ZH_COMPLETION_PREFIX_RE = re.compile(
     r"(?:已经|已)(?:经)?"
-    r"(?:查看|看看|检查|读取|读|运行|执行|安装|创建|修复|编辑|更新|搜索|获取|"
+    r"(?:查看|看看|检查|读取|读|运行|执行|安装|创建|修复|修改|编辑|更新|搜索|获取|"
     r"打开|启动|构建|验证|测试|确认|处理|继续|编译|部署|重启|停止|删除|移动|"
     r"复制|配置|设置|初始化|登录|注册|发送|请求|拉取|推送|提交|合并|回滚|备份|恢复|重试)"
 )
 _ZH_ACTION_VERB_WITH_SUFFIX_RE = re.compile(
-    r"(?:查看|看看|检查|读取|读|运行|执行|安装|创建|修复|编辑|更新|搜索|获取|"
+    r"(?:查看|看看|检查|读取|读|运行|执行|安装|创建|修复|修改|编辑|更新|搜索|获取|"
     r"打开|启动|构建|验证|测试|确认|处理|继续|编译|部署|重启|停止|删除|移动|"
     r"复制|配置|设置|初始化|登录|注册|发送|请求|拉取|推送|提交|合并|回滚|备份|恢复|重试)"
     r"(?:[\w\u4e00-\u9fff]{0,6})?"

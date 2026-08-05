@@ -75,6 +75,10 @@ class OpenCodeMessageNormalizationTests(unittest.TestCase):
             "Frontend deps installed. Now let me install backend deps and create the missing files:",
             "Let me also check the other source files — package.json was corrupted.",
             "Looks expected. Let me check for yt-dlp availability and the rest of the frontend.",
+            "Let me try to reproduce the failure now.",
+            "I'll attempt to restart the service.",
+            "Let me re-read the config file.",
+            "Let me reread the setup instructions.",
             "前端源文件列表是空的，让我看看 src 目录下有哪些文件。",
             "依赖已经安装。接下来我验证后端能否正常启动。",
         ]
@@ -166,6 +170,30 @@ class OpenCodeMessageNormalizationTests(unittest.TestCase):
         for sample in samples:
             with self.subTest(sample=sample):
                 self.assertTrue(_looks_like_pending_action(sample))
+
+    def test_detects_pending_action_with_modify_verb(self):
+        samples = [
+            "我修改 main.py。",
+            "让我修改 server.py。",
+            "我来修改这个文件。",
+            "我准备修改配置。",
+            "bilibili.py 已更新。现在修改 main.py（Range 支持、CORS 限制、SSRF 白名单、client 关闭生命周期）。",
+        ]
+
+        for sample in samples:
+            with self.subTest(sample=sample):
+                self.assertTrue(_looks_like_pending_action(sample))
+
+    def test_does_not_detect_completed_modify_actions(self):
+        samples = [
+            "我已经修改了 main.py。",
+            "我修改完成了。",
+            "修改成功。",
+        ]
+
+        for sample in samples:
+            with self.subTest(sample=sample):
+                self.assertFalse(_looks_like_pending_action(sample))
 
     def test_does_not_detect_completed_or_asked_pending_cases(self):
         samples = [

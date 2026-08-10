@@ -148,20 +148,27 @@ REASONING_MODELS = {"deepseek-r1", "deepseek-r1-0528-lkeap", "hunyuan-2.0-thinki
 # 修改后
 REASONING_MODELS = {"deepseek-r1", "deepseek-r1-0528-lkeap", "hunyuan-2.0-thinking-ioa",
     "hunyuan-2.0-thinking", "hy3-preview", "kimi-k2.6", "kimi-k2.6-ioa",
-    "kimi-k2.7", "deepseek-v4-pro", "glm-5.2"}
+    "kimi-k2.7", "deepseek-v4-pro", "deepseek-v4-flash", "glm-5.2"}
 ```
 
-### 2. 自动注入 reasoning 参数
+### 2. `reasoning_effort` 原样透传（思考深度可调）
+
+WorkBuddy 上游原生认识 OpenAI 格式的 `reasoning_effort` 字段，透传即触发思考并
+返回 `reasoning_content` 流。**不要**转成 `reasoning: {effort: ...}` 格式——实测会让
+上游把思考内联到正文、丢失思考流。
 
 ```python
 wb_body["model"] = model
 
-# 新增：思维模型自动注入 reasoning 参数
-if model in REASONING_MODELS:
+# reasoning_effort 原样透传；仅缺省时为推理模型注入默认
+if "reasoning_effort" not in wb_body and model in REASONING_MODELS:
     wb_body.setdefault("reasoning", {"effort": "medium"})
 
 access_token = await token_mgr.get_token()
 ```
+
+客户端侧：opencode 等客户端给模型声明 `"reasoning": true` 即可在模型面板选择
+思考深度（low/medium/high/max），请求自动携带 `reasoning_effort` 参数。
 
 ## 运维
 

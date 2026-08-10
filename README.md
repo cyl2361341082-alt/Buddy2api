@@ -51,12 +51,12 @@
 
 | 系列 | 模型 ID | 说明 |
 |------|---------|------|
-| **DeepSeek** | `deepseek-r1` | 推理模型，自动注入 reasoning 参数 |
+| **DeepSeek** | `deepseek-r1` | 推理模型，支持 `reasoning_effort` 透传 |
 | | `deepseek-v3` | 通用模型，稳定 |
 | | `deepseek-v3.2` | |
 | | `deepseek-v3-1` | |
 | | `deepseek-v4-pro` | 推理模型 |
-| | `deepseek-v4-flash` | 快速模型 |
+| | `deepseek-v4-flash` | 快速模型，支持 `reasoning_effort`（低/中/高/max） |
 | **GLM** | `glm-4.6` | |
 | | `glm-4.7` | |
 | | `glm-5.0` | |
@@ -592,7 +592,7 @@ sudo journalctl -u workbuddy-proxy | grep "expires in" | tail -1
 2. **`/v1/models` 列表不完整** — proxy 返回的模型列表只是上游 API 报告的一部分，实际可用的更多
 3. **混元/Kimi 模型在部分客户端中逐字显示** — 上游 API 每个 SSE 事件只吐 1-2 个中文字符
 4. **Token 提取需要 Windows** — 加密基于 DPAPI，只能在安装了 WorkBuddy 的 Windows 用户下解密
-5. **推理模型自动注入 reasoning 参数** — proxy 会自动给 `REASONING_MODELS` 集合中的模型添加 `reasoning.effort: medium`，不需要客户端侧处理
+5. **`reasoning_effort` 原样透传** — 客户端传的 `reasoning_effort`（low/medium/high/max）直接转发给上游，WorkBuddy 原生支持并返回 `reasoning_content` 思考流。仅当客户端未传且模型在 `REASONING_MODELS` 时，才注入默认 `reasoning.effort: medium`
 6. **ToS 灰区** — proxy 伪装 WorkBuddy IDE 的请求头（`X-IDE-Type`、`User-Agent`）调用上游 API。腾讯可能检测/封禁，自用风险自担
 7. **无内置 TLS** — proxy 明文监听 `0.0.0.0:19090`。生产环境应通过 Caddy/nginx 反代加 HTTPS
 
@@ -611,20 +611,27 @@ REASONING_MODELS = {"deepseek-r1", "deepseek-r1-0528-lkeap", "hunyuan-2.0-thinki
 # 扩展后
 REASONING_MODELS = {"deepseek-r1", "deepseek-r1-0528-lkeap", "hunyuan-2.0-thinking-ioa",
     "hunyuan-2.0-thinking", "hy3-preview", "kimi-k2.6", "kimi-k2.6-ioa",
-    "kimi-k2.7", "deepseek-v4-pro", "glm-5.2"}
+    "kimi-k2.7", "deepseek-v4-pro", "deepseek-v4-flash", "glm-5.2"}
 ```
 
-### 2. 自动注入 reasoning 参数
+### 2. `reasoning_effort` 原样透传（思考深度可调）
+
+WorkBuddy 上游原生认识 OpenAI 格式的 `reasoning_effort` 字段，直接透传即可
+触发思考并返回 `reasoning_content` 流。不要转换成 `reasoning: {effort: ...}` 格式——实测那样会
+使上游把思考内联到正文，丢失思考流。
 
 ```python
 wb_body["model"] = model
 
-# 思维模型自动注入 reasoning 参数
-if model in REASONING_MODELS:
+# reasoning_effort 原样透传；仅当客户端未传且模型在 REASONING_MODELS 时注入默认
+if "reasoning_effort" not in wb_body and model in REASONING_MODELS:
     wb_body.setdefault("reasoning", {"effort": "medium"})
 
 access_token = await token_mgr.get_token()
 ```
+
+客户端（如 opencode）侧只需给模型声明 `"reasoning": true`，即可在模型面板选择
+思考深度（low/medium/high/max），请求会自动携带 `reasoning_effort` 参数。
 
 ### 3. 安全加固（2026-06-22）
 

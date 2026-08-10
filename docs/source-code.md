@@ -36,7 +36,7 @@ GitHub: [rocky99261/workbuddy-proxy](https://github.com/rocky99261/workbuddy-pro
     ↓ OpenAI 兼容请求 (stream: true/false)
 server.py (FastAPI, 端口 19090)
     ↓ 校验 API Key → 映射模型名 → 注入 auth headers
-    ↓ 思维模型自动注入 reasoning 参数
+    ↓ reasoning_effort 原样透传；REASONING_MODELS 模型缺省时注入默认 reasoning
 copilot.tencent.com/v2/chat/completions
     ↓ 流式: SSE 事件逐行转发
     ↓ 非流式: 累积所有 chunk 后返回完整 JSON
@@ -66,26 +66,30 @@ MODEL_MAP = {
 }
 ```
 
-#### 3. 推理模型识别 (行 101)
+#### 3. 推理模型识别 (行 109)
 
 ```python
-REASONING_MODELS = {"deepseek-r1", "deepseek-r1-0528-lkeap", "hunyuan-2.0-thinking-ioa", ...}
+REASONING_MODELS = {"deepseek-r1", "deepseek-r1-0528-lkeap", "hunyuan-2.0-thinking-ioa",
+    "hunyuan-2.0-thinking", "hy3-preview", "kimi-k2.6", "kimi-k2.6-ioa",
+    "kimi-k2.7", "deepseek-v4-pro", "deepseek-v4-flash", "glm-5.2"}
 ```
 
-推理模型使用更长的超时（300s vs 120s），并自动注入 `reasoning` 参数。
+推理模型使用更长的超时（300s vs 120s）。客户端传的 `reasoning_effort`
+（OpenAI 格式）原样透传给上游——WorkBuddy 原生支持并返回 `reasoning_content` 思考流。
+仅当客户端未传该参数时，才为 `REASONING_MODELS` 中的模型注入默认 `reasoning.effort: medium`。
 
-#### 4. 请求转发 (行 529-560)
+#### 4. 请求转发 (行 1030-1054)
 
 ```python
 @app.post("/v1/chat/completions")
 async def chat_completions(request: Request):
     body = await request.json()
-    model = MODEL_MAP.get(raw_model, raw_model)  # 映射模型名
+    model = resolve_model(raw_model)  # 映射模型名
     wb_body = {k: v for k, v in body.items() if k != "stream"}
     wb_body["stream"] = True  # 上游始终用流式
     wb_body["model"] = model
-    # 注入 reasoning 参数
-    if model in REASONING_MODELS:
+    # reasoning_effort 原样透传；仅缺省时为推理模型注入默认
+    if "reasoning_effort" not in wb_body and model in REASONING_MODELS:
         wb_body.setdefault("reasoning", {"effort": "medium"})
 ```
 

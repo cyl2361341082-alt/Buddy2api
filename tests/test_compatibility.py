@@ -24,6 +24,7 @@ WorkBuddy 更新后运行此脚本，快速验证系统是否仍能正常工作�
 import argparse
 import asyncio
 import json
+import os
 import re
 import sys
 import time
@@ -31,7 +32,6 @@ from dataclasses import dataclass, field
 from datetime import datetime
 from enum import Enum
 from pathlib import Path
-from typing import Any
 
 if sys.platform == "win32":
     asyncio.set_event_loop_policy(asyncio.WindowsSelectorEventLoopPolicy())
@@ -47,10 +47,12 @@ except ImportError:
     sys.exit("缺少依赖: pip install pyjwt")
 
 
-PROXY_URL = "http://127.0.0.1:19090"
-PROXY_API_KEY = "wb-proxy-key"
-CDP_URL = "http://127.0.0.1:9222"
-WB_API_BASE = "https://copilot.tencent.com"
+PROXY_URL = os.getenv("PROXY_URL", "http://127.0.0.1:19090")
+PROXY_API_KEY = os.getenv("PROXY_API_KEY", "")
+if not PROXY_API_KEY:
+    sys.exit("PROXY_API_KEY 未设置：export PROXY_API_KEY=<your-key> 或写入 .env")
+CDP_URL = os.getenv("CDP_URL", "http://127.0.0.1:9222")
+WB_API_BASE = os.getenv("WB_API_BASE", "https://copilot.tencent.com")
 
 MODELS_TO_TEST = [
     "deepseek-v3",
@@ -101,6 +103,8 @@ class CompatibilityTester:
                 await self.test_header_validation()
                 await self.test_model_list()
                 await self.test_api_call()
+                await self.test_function_call()
+                await self.test_error_format()
             else:
                 self.results.append(TestResult(
                     "API 调用测试", Status.SKIP, "跳过（--skip-api 参数）"
@@ -412,6 +416,147 @@ class CompatibilityTester:
                 f"所有测试模型均失败: {error_msg}",
                 {"tried_models": models_to_try}
             ))
+
+    async def test_function_call(self):
+        """Test function/tool call response format."""
+        name = "Function Call 测试"
+        start = time.monotonic()
+
+        try:
+            resp = await self.http_client.post(
+                f"{PROXY_URL}/v1/chat/completions",
+                headers={
+                    "Authorization": f"Bearer {PROXY_API_KEY}",
+                    "Content-Type": "application/json",
+                },
+                json={
+                    "model": self.test_model or "deepseek-v3",
+                    "messages": [
+                        {"role": "user", "content": "What is the weather in Tokyo? Return the city name as a function call."}
+                    ],
+                    "tools": [{
+                        "type": "function",
+                        "function": {
+                            "name": "get_weather",
+                            "description": "Get weather for a city",
+                            "parameters": {
+                                "type": "object",
+                                "properties": {
+                                    "city": {"type": "string", "description": "City name"},
+                                },
+                                "required": ["city"],
+                            },
+                        },
+                    }],
+                    "tool_choice": {"type": "function", "function": {"name": "get_weather"}},
+                    "max_tokens": 50,
+                },
+                timeout=60,
+            )
+
+            elapsed = (time.monotonic() - start) * 1000
+
+            if resp.status_code == 200:
+                data = resp.json()
+                choices = data.get("choices", [])
+                if not choices:
+                    self.results.append(TestResult(
+                        name, Status.FAIL, "choices 数组为空"
+                    ))
+                    return
+
+                choice = choices[0]
+                msg = choice.get("message", {})
+                tool_calls = msg.get("tool_calls")
+
+                if tool_calls and len(tool_calls) > 0:
+                    tc = tool_calls[0]
+                    fn = tc.get("function", {})
+                    self.results.append(TestResult(
+                        name, Status.PASS,
+                        f"tool_calls 返回正常: {fn.get('name', '?')}({fn.get('arguments', '?')[:40]})",
+                        {"tool_calls": str(tool_calls)[:200]}
+                    ))
+                elif msg.get("content"):
+                    self.results.append(TestResult(
+                        name, Status.WARN,
+                        f"模型返回文本而非 tool_calls: {msg['content'][:80]}"
+                    ))
+                else:
+                    self.results.append(TestResult(
+                        name, Status.WARN,
+                        f"函数调用返回格式异常: {json.dumps(msg, ensure_ascii=False)[:200]}"
+                    ))
+            else:
+                body = resp.text[:300]
+                self.results.append(TestResult(
+                    name, Status.FAIL, f"HTTP {resp.status_code}: {body}"
+                ))
+
+        except httpx.TimeoutException:
+            elapsed = (time.monotonic() - start) * 1000
+            self.results.append(TestResult(name, Status.WARN, "函数调用超时（模型可能不支持 tool calling）"))
+        except Exception as e:
+            elapsed = (time.monotonic() - start) * 1000
+            self.results.append(TestResult(name, Status.FAIL, f"异常: {e}"))
+
+    async def test_error_format(self):
+        """Test error response format matches OpenAI schema."""
+        name = "错误格式测试"
+        start = time.monotonic()
+
+        try:
+            resp = await self.http_client.post(
+                f"{PROXY_URL}/v1/chat/completions",
+                headers={
+                    "Authorization": f"Bearer {PROXY_API_KEY}",
+                    "Content-Type": "application/json",
+                },
+                json={
+                    "model": "nonexistent-model-xyz",
+                    "messages": [{"role": "user", "content": "hi"}],
+                    "max_tokens": 10,
+                },
+                timeout=60,
+            )
+
+            elapsed = (time.monotonic() - start) * 1000
+            body = resp.json() if resp.headers.get("content-type", "").startswith("application/json") else None
+
+            if resp.status_code >= 400 and body:
+                err = body.get("error")
+                if not isinstance(err, dict):
+                    self.results.append(TestResult(
+                        name, Status.FAIL,
+                        f"缺少顶层 error 对象: {json.dumps(body, ensure_ascii=False)[:200]}"
+                    ))
+                elif "message" not in err or "type" not in err:
+                    self.results.append(TestResult(
+                        name, Status.FAIL,
+                        f"error 对象缺少 message/type: {json.dumps(err, ensure_ascii=False)[:200]}"
+                    ))
+                else:
+                    self.results.append(TestResult(
+                        name, Status.PASS,
+                        f"错误格式符合 OpenAI schema: {err.get('type')} - {err.get('message', '')[:50]}"
+                    ))
+            elif resp.status_code >= 400:
+                self.results.append(TestResult(
+                    name, Status.FAIL,
+                    f"HTTP {resp.status_code} 但响应非 JSON: {resp.text[:200]}"
+                ))
+            else:
+                self.results.append(TestResult(
+                    name, Status.WARN,
+                    f"模型 '{self.test_model or 'unknown'}' 返回 200（未触发错误）"
+                ))
+
+        except httpx.TimeoutException:
+            elapsed = (time.monotonic() - start) * 1000
+            self.results.append(TestResult(name, Status.WARN, "错误测试超时"))
+        except Exception as e:
+            elapsed = (time.monotonic() - start) * 1000
+            self.results.append(TestResult(name, Status.FAIL, f"异常: {e}"))
 
     def print_summary(self):
         print("\n" + "-" * 60)

@@ -3,6 +3,13 @@ chcp 65001 >nul 2>&1
 title WorkBuddy Proxy
 cd /d "%~dp0"
 
+:: ---- Load .env if present ----
+if exist ".env" (
+    for /f "usebackq tokens=1,* delims==" %%a in (".env") do (
+        set "%%a=%%b"
+    )
+)
+
 :: ---- Locate Python ----
 where python >nul 2>&1
 if %errorlevel% neq 0 (
@@ -49,12 +56,24 @@ if not exist "data\token.json" (
 set PORT=19090
 if not "%~1"=="" set PORT=%~1
 
+:: ---- Verify API key is set ----
+if "%PROXY_API_KEY%"=="" (
+    echo [ERROR] PROXY_API_KEY 未设置，请先配置 .env 或环境变量
+    echo         生成: PowerShell -Command "(-join ((48..57)+(97..102) ^| Get-Random -Count 64 ^| %% {[char]$_}))"
+    echo         写入: echo PROXY_API_KEY=^<key^> > .env
+    pause
+    exit /b 1
+)
+
+:: ---- Show key prefix/suffix only (avoid full leak) ----
+set "KEY_DISPLAY=%PROXY_API_KEY:~0,4%***%PROXY_API_KEY:~-4%"
+
 echo.
 echo ==================================================
 echo   WorkBuddy OpenAI-Compatible Reverse Proxy
 echo ==================================================
 echo   端口:    http://127.0.0.1:%PORT%/v1
-echo   API Key: wb-proxy-key
+echo   API Key: %KEY_DISPLAY%
 echo ==================================================
 echo   按 Ctrl+C 停止服务
 echo.

@@ -9,7 +9,8 @@ services:
     env_file:
       - path: .env
         required: false
-    # 仅强制容器内访问宿主 CDP；端口与 API Key 由 .env 或 server.py 默认值决定
+    # PROXY_API_KEY 必须通过 .env 注入（不设则 server.py 启动即退出）
+    # 生成强随机值：openssl rand -hex 32
     environment:
       CDP_URL: http://host.docker.internal:9222
     restart: unless-stopped
